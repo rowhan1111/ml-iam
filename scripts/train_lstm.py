@@ -24,6 +24,7 @@ def _default_best_params_from_config() -> dict:
         "sequence_length": default_config.sequence_length,
         "target_offset": default_config.target_offset,
         "embedding_dim": default_config.embedding_dim,
+        "use_grud_missingness": default_config.use_grud_missingness,
     }
 
 

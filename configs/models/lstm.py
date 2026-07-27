@@ -69,6 +69,13 @@ class LSTMTrainerConfig:
     target_offset: int = 0  # Set 1 for warm start: reserves encoder context for future predictions (set 0 for cold start)
     mask_value: float = -1.0
 
+    # GRU-D-style missingness handling (Che et al. 2018): when True, continuous
+    # features with a matching "<feature>_is_missing" column decay toward the
+    # (scaled) mean and decay the hidden state, based on elapsed time (DeltaYears)
+    # since each feature's last true observation, instead of being treated as a
+    # plain median-imputed input. See LSTMModel for the decay implementation.
+    use_grud_missingness: bool = True
+
     # Early stopping
     monitor: str = "val_loss"
     mode: str = "min"

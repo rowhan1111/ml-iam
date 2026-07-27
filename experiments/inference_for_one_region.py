@@ -560,6 +560,7 @@ def _infer_lstm(artifacts, synthetic, features, targets):
         scaler_X=scaler_X, scaler_y=scaler_y,
         fit_scalers=False,
         categorical_features=categorical_features,
+        use_grud_missingness=config.use_grud_missingness,
     )
     loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=False,
                         num_workers=1, persistent_workers=False)

@@ -101,6 +101,7 @@ class LSTMDataset(Dataset):
         scaler_y: Optional[StandardScaler] = None,
         fit_scalers: bool = True,
         categorical_features: Optional[List[str]] = None,
+        use_grud_missingness: bool = False,
     ):
         from configs.data import INDEX_COLUMNS
         self.sequence_length = sequence_length
@@ -111,6 +112,7 @@ class LSTMDataset(Dataset):
         self.time_idx = time_idx
         self.group_ids = group_ids if group_ids is not None else INDEX_COLUMNS
         self.categorical_features = categorical_features or []
+        self.use_grud_missingness = use_grud_missingness
 
         # Separate continuous features (to be scaled) from categorical (kept as int codes)
         continuous_features = [f for f in features if f not in self.categorical_features]
@@ -157,12 +159,79 @@ class LSTMDataset(Dataset):
         self.scaler_X = scaler_X
         self.scaler_y = scaler_y
 
+        # GRU-D (Che et al. 2018): for every continuous feature with a matching
+        # "<feature>_is_missing" indicator column, compute per-row (mask, delta,
+        # last-observed-value) so LSTMModel can decay the input toward the
+        # (scaled) mean and decay the hidden state, based on elapsed real time
+        # (DeltaYears) since that specific feature was last truly observed --
+        # instead of silently trusting the train-median-imputed value.
+        self.grud_feature_names: List[str] = []
+        if self.use_grud_missingness:
+            self.grud_feature_names = [
+                f for f in continuous_features
+                if f"{f}_is_missing" in continuous_features
+            ]
+
+        grud_dim = len(self.grud_feature_names)
+        if grud_dim > 0:
+            mask_full = np.stack(
+                [1.0 - data[f"{f}_is_missing"].to_numpy(dtype=np.float32) for f in self.grud_feature_names],
+                axis=1,
+            )  # [n_rows, grud_dim], 1 = observed, 0 = missing
+            delta_years = data["DeltaYears"].to_numpy(dtype=np.float32) if "DeltaYears" in data.columns else np.zeros(len(data), dtype=np.float32)
+            col_positions = [continuous_features.index(f) for f in self.grud_feature_names]
+            last_obs_full = np.zeros((len(data), grud_dim), dtype=np.float32)
+            delta_full = np.zeros((len(data), grud_dim), dtype=np.float32)
+
+            n_missing_cells = 0
+            for _, group_data in data.groupby(self.group_ids):
+                pos = [data.index.get_loc(i) for i in group_data.index]
+                group_mask = mask_full[pos]
+                group_gap = delta_years[pos]
+                group_x = self.X_cont_scaled[pos][:, col_positions]
+
+                last_obs = np.zeros(grud_dim, dtype=np.float32)
+                delta_prev = np.zeros(grud_dim, dtype=np.float32)
+                for t in range(len(pos)):
+                    if t > 0:
+                        observed_prev = group_mask[t - 1] == 1.0
+                        delta_prev = np.where(observed_prev, group_gap[t], delta_prev + group_gap[t])
+                    delta_full[pos[t]] = delta_prev
+                    last_obs_full[pos[t]] = last_obs
+                    observed_now = group_mask[t] == 1.0
+                    last_obs = np.where(observed_now, group_x[t], last_obs)
+                n_missing_cells += int((group_mask == 0.0).sum())
+
+            self.grud_mask_full = mask_full
+            self.grud_delta_full = delta_full
+            self.grud_last_obs_full = last_obs_full
+
+            total_cells = len(data) * grud_dim
+            logging.info(
+                "GRU-D missingness handling ENABLED: decay applied to %d/%d continuous features "
+                "(%d/%d cells, %.1f%% missing in this split)",
+                grud_dim, len(continuous_features), n_missing_cells, total_cells,
+                100.0 * n_missing_cells / total_cells if total_cells else 0.0,
+            )
+        else:
+            self.grud_mask_full = np.empty((len(data), 0), dtype=np.float32)
+            self.grud_delta_full = np.empty((len(data), 0), dtype=np.float32)
+            self.grud_last_obs_full = np.empty((len(data), 0), dtype=np.float32)
+            if self.use_grud_missingness:
+                logging.warning(
+                    "GRU-D missingness handling requested but no continuous feature has a matching "
+                    "'<feature>_is_missing' column; decay will be a no-op."
+                )
+
         # Create sequences WITHIN groups (like TFT)
         self.X_sequences = []       # continuous features (scaled)
         self.cat_sequences = []     # categorical indices (unscaled)
         self.y_sequences = []
         self.previous_targets = []  # Previous targets for teacher forcing
         self.masks = []
+        self.grud_masks = []        # GRU-D observed/missing mask per feature
+        self.grud_deltas = []       # GRU-D time-since-last-observed per feature
+        self.grud_last_obs = []     # GRU-D last true observed value per feature
         self.group_info = []
 
         # Group by the group_ids columns
@@ -201,6 +270,9 @@ class LSTMDataset(Dataset):
                 self.y_sequences.append(torch.FloatTensor(y_seq))
                 self.previous_targets.append(torch.FloatTensor(prev_targets_seq))
                 self.masks.append(torch.FloatTensor(mask.values if hasattr(mask, 'values') else [mask]))
+                self.grud_masks.append(torch.FloatTensor(self.grud_mask_full[start_pos:start_pos + sequence_length]))
+                self.grud_deltas.append(torch.FloatTensor(self.grud_delta_full[start_pos:start_pos + sequence_length]))
+                self.grud_last_obs.append(torch.FloatTensor(self.grud_last_obs_full[start_pos:start_pos + sequence_length]))
                 self.group_info.append(group_name)
 
         self.X_sequences = torch.stack(self.X_sequences)
@@ -208,6 +280,9 @@ class LSTMDataset(Dataset):
         self.y_sequences = torch.stack(self.y_sequences)
         self.previous_targets = torch.stack(self.previous_targets)
         self.masks = torch.stack(self.masks)
+        self.grud_masks = torch.stack(self.grud_masks)
+        self.grud_deltas = torch.stack(self.grud_deltas)
+        self.grud_last_obs = torch.stack(self.grud_last_obs)
 
     def __len__(self):
         return len(self.X_sequences)
@@ -219,6 +294,9 @@ class LSTMDataset(Dataset):
             'y': self.y_sequences[idx],
             'previous_targets': self.previous_targets[idx],  # For teacher forcing
             'mask': self.masks[idx],
+            'grud_mask': self.grud_masks[idx],
+            'grud_delta': self.grud_deltas[idx],
+            'grud_last_obs': self.grud_last_obs[idx],
             'group': self.group_info[idx]
         }
 
@@ -247,6 +325,8 @@ class LSTMModel(LightningModule):
         num_model_families: int = 0,
         num_regions: int = 0,
         embedding_dim: int = 8,
+        use_grud_missingness: bool = False,
+        grud_feature_indices: Optional[List[int]] = None,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -300,6 +380,36 @@ class LSTMModel(LightningModule):
         self.scheduler_name = scheduler
         self.scheduler_params = scheduler_params or {}
 
+        # GRU-D-style missingness handling (Che et al. 2018). gamma_x is a
+        # diagonal (per-feature) decay applied to the input toward the scaled
+        # mean (0); gamma_h is a full Linear decay applied to the hidden state
+        # before each LSTM step. Both use gamma = exp(-relu(W*delta + b)), so
+        # delta=0 (just observed) gives gamma=1 (no decay) and larger gaps
+        # decay toward 0.
+        grud_feature_indices = grud_feature_indices or []
+        self.use_grud_missingness = use_grud_missingness and len(grud_feature_indices) > 0
+        self.grud_feature_dim = len(grud_feature_indices)
+        if self.use_grud_missingness:
+            self.register_buffer(
+                "grud_feature_indices", torch.tensor(grud_feature_indices, dtype=torch.long)
+            )
+            self.grud_gamma_x_weight = nn.Parameter(torch.zeros(self.grud_feature_dim))
+            # Bias starts slightly positive (not exactly 0) so the ReLU's input isn't
+            # pinned at its exact kink -- at w=0, b=0, relu(w*delta+b)=relu(0)=0 for
+            # every delta, and PyTorch's relu grad at input==0 is 0, so gradients would
+            # never reach gamma_x_weight/bias. A small positive bias keeps gamma_x~1
+            # (near-zero decay) at init while unblocking gradient flow immediately.
+            self.grud_gamma_x_bias = nn.Parameter(torch.full((self.grud_feature_dim,), 0.01))
+            self.grud_gamma_h = nn.Linear(self.grud_feature_dim, hidden_size)
+            logging.info(
+                "LSTMModel: GRU-D-style input/hidden decay ENABLED (%d decayed features, hidden_size=%d)",
+                self.grud_feature_dim, hidden_size,
+            )
+        elif use_grud_missingness:
+            logging.warning(
+                "LSTMModel: use_grud_missingness=True but grud_feature_indices is empty; decay disabled."
+            )
+
     def _embed_categoricals(self, cat_indices):
         """Compute embedding vectors from categorical indices.
 
@@ -325,7 +435,10 @@ class LSTMModel(LightningModule):
             col += 1
         return torch.cat(parts, dim=-1)
 
-    def forward(self, exogenous_seq, mask=None, previous_targets=None, teacher_forcing=True, cat_indices=None):
+    def forward(
+        self, exogenous_seq, mask=None, previous_targets=None, teacher_forcing=True, cat_indices=None,
+        grud_mask=None, grud_delta=None, grud_last_obs=None,
+    ):
         """
         Step-by-step LSTM unrolling with proper teacher forcing.
 
@@ -334,12 +447,19 @@ class LSTMModel(LightningModule):
         - emb_t: categorical embeddings (static per scenario, repeated each step)
         - y_{t-1}: previous target (teacher forcing vs autoregressive)
 
+        When self.use_grud_missingness, u_t's GRU-D-eligible columns are
+        replaced each step with a decayed value (toward the scaled mean, i.e.
+        0) instead of the train-median-imputed value, and the hidden/cell
+        state is decayed before the LSTM step -- see GRU-D (Che et al. 2018).
+
         Args:
             exogenous_seq: Continuous features [batch_size, seq_len, exogenous_size]
             mask: Optional mask for variable-length sequences
             previous_targets: Previous targets for teacher forcing [batch_size, seq_len, output_size]
             teacher_forcing: Whether to use teacher forcing (True) or autoregressive (False)
             cat_indices: Categorical indices [batch_size, seq_len, num_cat_features] (LongTensor)
+            grud_mask/grud_delta/grud_last_obs: [batch_size, seq_len, grud_feature_dim], only
+                used when self.use_grud_missingness.
         """
         batch_size, seq_len, _ = exogenous_seq.size()
 
@@ -383,9 +503,33 @@ class LSTMModel(LightningModule):
         # Initialize previous target (zeros for first timestep)
         prev_target = torch.zeros(batch_size, self.output_size, device=exogenous_seq.device, dtype=exogenous_seq.dtype)
 
+        use_grud = (
+            self.use_grud_missingness
+            and grud_mask is not None and grud_delta is not None and grud_last_obs is not None
+        )
+
         for t in range(seq_len):
             # Current exogenous features u_t (continuous + embeddings already concatenated)
             u_t = exogenous_seq[:, t, :]  # [batch_size, exogenous_size + embedding_size]
+
+            if use_grud:
+                delta_t = grud_delta[:, t, :]      # [batch_size, grud_feature_dim]
+                mask_t = grud_mask[:, t, :]
+                last_obs_t = grud_last_obs[:, t, :]
+
+                # Input decay: x_hat = m * x_observed + (1-m) * gamma_x * x_last_obs
+                # (the GRU-D "+ (1-gamma_x) * mean" term vanishes since the
+                # scaled empirical mean is 0).
+                gamma_x_t = torch.exp(-F.relu(self.grud_gamma_x_weight * delta_t + self.grud_gamma_x_bias))
+                u_t_grud_current = u_t.index_select(1, self.grud_feature_indices)
+                x_hat_t = mask_t * u_t_grud_current + (1 - mask_t) * gamma_x_t * last_obs_t
+                u_t = u_t.index_copy(1, self.grud_feature_indices, x_hat_t)
+
+                # Hidden/cell state decay before this step's LSTM update.
+                if hidden is not None:
+                    gamma_h_t = torch.exp(-F.relu(self.grud_gamma_h(delta_t)))  # [batch_size, hidden_size]
+                    hidden = gamma_h_t.unsqueeze(0) * hidden
+                    cell = gamma_h_t.unsqueeze(0) * cell
 
             # Previous target y_{t-1} (teacher forcing or autoregressive)
             if t == 0:
@@ -434,11 +578,12 @@ class LSTMModel(LightningModule):
         x, y, mask = batch['x'], batch['y'], batch['mask']
         cat = batch.get('cat', None)
         previous_targets = batch.get('previous_targets', None)
+        grud_kwargs = self._grud_kwargs(batch)
 
         if self.include_previous_target and previous_targets is not None:
-            y_hat = self(x, mask, previous_targets=previous_targets, teacher_forcing=True, cat_indices=cat)
+            y_hat = self(x, mask, previous_targets=previous_targets, teacher_forcing=True, cat_indices=cat, **grud_kwargs)
         else:
-            y_hat = self(x, mask, teacher_forcing=False, cat_indices=cat)
+            y_hat = self(x, mask, teacher_forcing=False, cat_indices=cat, **grud_kwargs)
 
         loss = F.mse_loss(y_hat, y)
         self.log('train_loss', loss, prog_bar=True, sync_dist=True)
@@ -448,7 +593,7 @@ class LSTMModel(LightningModule):
         x, y, mask = batch['x'], batch['y'], batch['mask']
         cat = batch.get('cat', None)
 
-        y_hat = self(x, mask, teacher_forcing=False, cat_indices=cat)
+        y_hat = self(x, mask, teacher_forcing=False, cat_indices=cat, **self._grud_kwargs(batch))
         loss = F.mse_loss(y_hat, y)
         self.log('val_loss', loss, prog_bar=True, sync_dist=True)
         return loss
@@ -457,7 +602,7 @@ class LSTMModel(LightningModule):
         x, y, mask = batch['x'], batch['y'], batch['mask']
         cat = batch.get('cat', None)
 
-        y_hat = self(x, mask, teacher_forcing=False, cat_indices=cat)
+        y_hat = self(x, mask, teacher_forcing=False, cat_indices=cat, **self._grud_kwargs(batch))
         loss = F.mse_loss(y_hat, y)
         self.log('test_loss', loss, sync_dist=True)
         return y_hat
@@ -466,7 +611,17 @@ class LSTMModel(LightningModule):
         x, mask = batch['x'], batch['mask']
         cat = batch.get('cat', None)
 
-        return self(x, mask, teacher_forcing=False, cat_indices=cat)
+        return self(x, mask, teacher_forcing=False, cat_indices=cat, **self._grud_kwargs(batch))
+
+    def _grud_kwargs(self, batch: Dict) -> Dict:
+        """Pull GRU-D tensors out of a batch dict, if this model uses them."""
+        if not self.use_grud_missingness:
+            return {}
+        return {
+            "grud_mask": batch.get("grud_mask"),
+            "grud_delta": batch.get("grud_delta"),
+            "grud_last_obs": batch.get("grud_last_obs"),
+        }
 
     def configure_optimizers(self):
         if self.optimizer_name.lower() == "adam":
@@ -520,6 +675,7 @@ def create_lstm_datasets(
     target_offset: int = 0,
     mask_value: float = -1.0,
     categorical_features: Optional[List[str]] = None,
+    use_grud_missingness: bool = False,
 ) -> Tuple[LSTMDataset, LSTMDataset]:
     """Create LSTM datasets for training and validation with proper group handling."""
     categorical_features = categorical_features or []
@@ -548,6 +704,7 @@ def create_lstm_datasets(
         mask_value=mask_value,
         fit_scalers=True,
         categorical_features=categorical_features,
+        use_grud_missingness=use_grud_missingness,
     )
 
     val_dataset = LSTMDataset(
@@ -559,9 +716,14 @@ def create_lstm_datasets(
         scaler_y=train_dataset.scaler_y,
         fit_scalers=False,
         categorical_features=categorical_features,
+        use_grud_missingness=use_grud_missingness,
     )
 
-    return train_dataset, val_dataset, encoded_features
+    # Indices (within `encoded_features`) of the continuous features GRU-D
+    # actually applies decay to -- needed by create_lstm_model to size gamma_x/gamma_h.
+    grud_feature_indices = [encoded_features.index(f) for f in train_dataset.grud_feature_names]
+
+    return train_dataset, val_dataset, encoded_features, grud_feature_indices
 
 
 def create_lstm_dataloaders(
@@ -598,11 +760,14 @@ def create_lstm_model(
     include_previous_target: bool = True,
     num_model_families: int = 0,
     num_regions: int = 0,
+    grud_feature_indices: Optional[List[int]] = None,
 ) -> LSTMModel:
     """Create LSTM model with given configuration.
 
     Args:
         features: Continuous (encoded) feature names — categoricals are handled via embeddings.
+        grud_feature_indices: Indices (within `features`) of continuous features GRU-D should
+            decay -- from create_lstm_datasets. Only used when config.use_grud_missingness.
     """
     # exogenous_size = number of continuous features in the data tensor
     exogenous_size = len(features)
@@ -627,6 +792,8 @@ def create_lstm_model(
         num_model_families=num_model_families,
         num_regions=num_regions,
         embedding_dim=config.embedding_dim,
+        use_grud_missingness=config.use_grud_missingness,
+        grud_feature_indices=grud_feature_indices,
     )
 
 
@@ -709,7 +876,7 @@ def create_lstm_datasets_with_forecasting(
 
     if mode == "train":
         # Training: use all features as-is
-        train_dataset, val_dataset, encoded_features = create_lstm_datasets(
+        train_dataset, val_dataset, encoded_features, _ = create_lstm_datasets(
             train_data, val_data, features, targets,
             sequence_length=sequence_length,
         )
@@ -729,7 +896,7 @@ def create_lstm_datasets_with_forecasting(
 
         # Use a dummy split for create_lstm_datasets then take the "val" dataset
         # which uses scalers fitted on predict_data
-        test_dataset, _, _ = create_lstm_datasets(
+        test_dataset, _, _, _ = create_lstm_datasets(
             predict_data, predict_data, features, targets,
             sequence_length=sequence_length,
         )
@@ -787,7 +954,7 @@ def hyperparameter_search_lstm_parallel(
             try:
                 # Create datasets
                 sequence_length = params.get("sequence_length", LSTMTrainerConfig().sequence_length)
-                train_dataset, val_dataset, model_features = create_lstm_datasets(
+                train_dataset, val_dataset, model_features, _ = create_lstm_datasets(
                     train_data, val_data, features, targets, sequence_length=sequence_length, target_offset=LSTMTrainerConfig().target_offset,
                     categorical_features=categorical_features,
                 )
@@ -975,7 +1142,7 @@ def hyperparameter_search_lstm_sequential(
 
         # Create datasets
         sequence_length = params.get("sequence_length", LSTMTrainerConfig().sequence_length)
-        train_dataset, val_dataset, model_features = create_lstm_datasets(
+        train_dataset, val_dataset, model_features, _ = create_lstm_datasets(
             train_data, val_data, features, targets, sequence_length=sequence_length, target_offset=LSTMTrainerConfig().target_offset,
             categorical_features=categorical_features,
         )
@@ -1134,12 +1301,15 @@ def train_final_lstm(
     sequence_length = best_params.get("sequence_length", LSTMTrainerConfig().sequence_length)
     target_offset = best_params.get("target_offset", LSTMTrainerConfig().target_offset)
 
+    use_grud_missingness = best_params.get("use_grud_missingness", LSTMTrainerConfig().use_grud_missingness)
+
     # Create datasets: scalers fit on combined_train, applied to monitor
-    train_dataset, monitor_dataset, encoded_features = create_lstm_datasets(
+    train_dataset, monitor_dataset, encoded_features, grud_feature_indices = create_lstm_datasets(
         combined_train, monitor_data, features, targets,
         sequence_length=sequence_length,
         target_offset=target_offset,
         categorical_features=categorical_features,
+        use_grud_missingness=use_grud_missingness,
     )
     non_numeric_cols = _infer_non_numeric_feature_columns(combined_train, [f for f in features if f not in categorical_features])
 
@@ -1163,6 +1333,7 @@ def train_final_lstm(
         sequence_length=sequence_length,
         target_offset=target_offset,
         embedding_dim=embedding_dim,
+        use_grud_missingness=use_grud_missingness,
     )
 
     output_size = len(targets)
@@ -1171,6 +1342,7 @@ def train_final_lstm(
         encoded_features, output_size, config,
         num_model_families=num_model_families,
         num_regions=num_regions,
+        grud_feature_indices=grud_feature_indices,
     )
 
     # Create final trainer with early stopping and CSV logging
@@ -1274,6 +1446,11 @@ def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:
     all_features = features + categorical_features
 
     # Create test dataset - autoregressive prediction during inference
+    # use_grud_missingness must match training: the checkpoint (loaded above via
+    # save_hyperparameters()) already reconstructs the model's GRU-D decay
+    # modules correctly, but the dataset itself must also compute real
+    # mask/delta/last-observed tensors -- otherwise the model would silently
+    # receive all-zero GRU-D inputs instead of erroring.
     test_dataset = LSTMDataset(
         test_data_enc, all_features, targets,
         sequence_length=sequence_length,
@@ -1282,6 +1459,7 @@ def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:
         scaler_y=scaler_y,
         fit_scalers=False,
         categorical_features=categorical_features,
+        use_grud_missingness=config.use_grud_missingness,
     )
 
     # Create data loader

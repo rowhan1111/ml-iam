@@ -121,6 +121,10 @@ def load_artifacts(run_id: str):
         from configs.models.lstm import LSTMTrainerConfig
 
         model = LSTMModel.load_from_checkpoint(os.path.join(run_root, "final", "best.ckpt"))
+        scaler_X = store.load_artifact("lstm_scaler_X.pkl")
+        scaler_y = store.load_artifact("lstm_scaler_y.pkl")
+        if model.has_lag_features:
+            model.set_lag_scale_buffers(scaler_X, scaler_y)
         model.eval()
 
         meta = {}
@@ -131,8 +135,8 @@ def load_artifacts(run_id: str):
 
         return model_type, {
             "model": model,
-            "scaler_X": store.load_artifact("lstm_scaler_X.pkl"),
-            "scaler_y": store.load_artifact("lstm_scaler_y.pkl"),
+            "scaler_X": scaler_X,
+            "scaler_y": scaler_y,
             "features": meta.get("lstm_features", feat_meta["features"]),
             "raw_features": meta.get("lstm_raw_features", feat_meta["features"]),
             "targets": feat_meta["targets"],
@@ -553,6 +557,7 @@ def _infer_lstm(artifacts, synthetic, features, targets):
         if col not in data.columns:
             data[col] = 0.0
 
+    lag_indices = model.lag_indices if model.has_lag_features else {}
     dataset = LSTMDataset(
         data, all_features, targets,
         sequence_length=seq_len,
@@ -561,6 +566,7 @@ def _infer_lstm(artifacts, synthetic, features, targets):
         fit_scalers=False,
         categorical_features=categorical_features,
         use_grud_missingness=config.use_grud_missingness,
+        lag_indices=lag_indices,
     )
     loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=False,
                         num_workers=1, persistent_workers=False)

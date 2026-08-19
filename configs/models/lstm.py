@@ -74,77 +74,17 @@ class LSTMTrainerConfig:
     scheduler_params: Dict[str, Any] = field(default_factory=dict)
 
     # Data processing
-    # 2026-08-14: bumped from 1 to 2 so scheduled sampling (see
-    # use_scheduled_sampling below) has a genuine within-sequence "past" to
-    # inject into -- at sequence_length=1 the training loop's single timestep
-    # always has empty past_preds, so the injection condition can never fire
-    # (same structural issue the inference rollout had before it was fixed to
-    # feed full-group-length sequences; training uses a fixed short window
-    # instead, so a small bump here rather than "full history" is the fix).
-    sequence_length: int = 2  # Number of historical timesteps fed into the model
+    # 2026-08-18: reverted 2->1. The seq_len=2 bump existed only to give
+    # scheduled sampling a within-sequence "past" to inject into -- upstream's
+    # bb80334 removed the whole explicit-lag-feature mechanism (scheduled
+    # sampling, GRU-D-in-the-loop, lag injection all lived in the step-by-step
+    # forward() path that no longer exists) after finding lag features hurt
+    # accuracy even leak-free (R2=0.844 with vs 0.957 without, per-target-avg
+    # metric). Reverted to upstream's tested default rather than carrying
+    # sequence_length=2 forward for a rationale that no longer applies.
+    sequence_length: int = 1  # Number of historical timesteps fed into the model
     target_offset: int = 0  # Set 1 for warm start: reserves encoder context for future predictions (set 0 for cold start)
     mask_value: float = -1.0
-
-    # GRU-D-style missingness handling (Che et al. 2018): when True, continuous
-    # features with a matching "<feature>_is_missing" column decay toward the
-    # (scaled) mean and decay the hidden state, based on elapsed time (DeltaYears)
-    # since each feature's last true observation, instead of being treated as a
-    # plain median-imputed input. See LSTMModel for the decay implementation.
-    use_grud_missingness: bool = True
-
-    # Scheduled sampling (Bengio et al. 2015): when True, ramps a per-sample
-    # probability (0 -> scheduled_sampling_max_prob, linear over
-    # scheduled_sampling_ramp_epochs) of using the model's own prior-step
-    # prediction instead of the ground-truth lag value during teacher-forced
-    # training, so the model practices recovering from its own errors --
-    # targets exposure bias in the autoregressive rollout. Off by default;
-    # see LSTMModel.forward()'s sampling_prob / _scheduled_sampling_prob().
-    use_scheduled_sampling: bool = True
-    scheduled_sampling_max_prob: float = 0.5
-    scheduled_sampling_ramp_epochs: int = 50
-
-    # Smoothness regularization: penalizes the curvature (second difference)
-    # across the model's own consecutive self-fed predictions during training,
-    # discouraging the period-2 oscillation ("sawtooth") found in ~30% of
-    # WITCH/IMAGE autoregressive rollouts, concentrated in Coal/Gas/CO2
-    # (2026-08-14 investigation -- see LSTMModel.training_step()). Off by
-    # default (0.0 = no behavior change).
-    smoothness_weight: float = 0.0
-    # Decoupled smoothness rollout (2026-08-14): when > 0 (and smoothness_weight
-    # > 0), the training dataset also carries up to this many real future rows
-    # per sample immediately after the base window, and the penalty is computed
-    # over an autoregressive extension through them -- letting sequence_length
-    # stay at its accuracy-optimal value (2, matching lstm_09) instead of having
-    # to grow just to fit the penalty (see LSTMDataset.smoothness_rollout_steps,
-    # LSTMModel._rollout_extension() -- built after lstm_11/12/13 showed a
-    # same-window penalty's forced sequence_length increase cost more accuracy
-    # than the penalty itself). When 0 (default) with smoothness_weight > 0,
-    # falls back to the older same-window penalty (needs sequence_length >= 3).
-    smoothness_rollout_steps: int = 0
-
-    # 2026-08-14: superseding smoothness_weight, based on a follow-up spectral
-    # diagnostic (experiments/diagnose_spectral_content.py) run after
-    # lstm_11-14 all hurt rollout accuracy despite killing the sawtooth --
-    # found that a sign-flip-based "alternation fraction" metric overstates
-    # how much of some targets' trajectories (e.g. CO2) are genuinely
-    # oscillation-dominated: high sign-flip rate but low actual energy at the
-    # alternation frequency, vs. real trend curvature. A blanket curvature
-    # penalty can't tell those apart, which is the likely reason lstm_14
-    # (strongest, cleanest version of that penalty) also had by far the worst
-    # rollout-accuracy regression. These two fields replace it:
-    #   spectral_weight: penalizes only the Nyquist-frequency (period-2
-    #     alternation) share of the lookahead rollout's spectral energy,
-    #     leaving real low/mid-frequency trend content alone.
-    #   extension_supervised_weight: real ground-truth MSE loss at each
-    #     lookahead step (not just an unsupervised penalty) -- lstm_14 showed
-    #     an unsupervised smoothness-only signal over a self-fed horizon
-    #     teaches the model to collapse toward a flat trajectory rather than
-    #     track real dynamics, since nothing there ever corrects it with a
-    #     real target.
-    # Both reuse smoothness_rollout_steps for the lookahead horizon length;
-    # both off by default (0.0 = no behavior change). See training_step().
-    spectral_weight: float = 0.0
-    extension_supervised_weight: float = 0.0
 
     # Early stopping
     monitor: str = "val_loss"

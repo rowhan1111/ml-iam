@@ -69,18 +69,10 @@ class TFTDatasetConfig:
             targets = [targets]
         excluded = set(CATEGORICAL_COLUMNS)
 
-        # Lagged target columns (prev_X, prev2_X, …) are unknown at forecast
-        # time.  Everything else — scenario drivers, indicators, time columns
-        # — is known future by construction.
-        import re
-        _lag_re = re.compile(r"^prev\d*_")
-        unknown_reals = [
-            f for f in features
-            if f not in excluded and _lag_re.match(f)
-        ]
+        unknown_reals = []
         time_known_reals = [
             f for f in features
-            if f not in excluded and not _lag_re.match(f)
+            if f not in excluded
         ]
 
         # Include __observed mask columns as known reals so the masked loss

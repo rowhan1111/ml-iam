@@ -1,0 +1,18 @@
+# LSTM run config for the freshly processed AR6 dataset (2026-07-14)
+# Usage: python scripts/train_from_config.py --run configs/runs/lstm_run.yaml
+
+model: lstm
+
+dataset: pipeline-min10100-comp0.4-out=9vars-exclude-year-apply-base-year-interp-targets-scale-impute-2026-07-14
+
+# Only GPU 0 exists on this machine
+cuda_visible_devices:
+  default: "0"
+
+# LSTM-specific: whether to require full lag history
+lag_required: true
+
+# Skip hyperparameter search (use configs/models/lstm.py defaults) to keep this first run quick.
+phases: [preprocess, train, test, plot]
+
+note: "First LSTM run on 2026-07-14 dataset, default hyperparameters, no search."

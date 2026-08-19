@@ -103,6 +103,7 @@ class LSTMDataset(Dataset):
         categorical_features: Optional[List[str]] = None,
         use_grud_missingness: bool = False,
         lag_indices: Optional[Dict[int, List[int]]] = None,
+        smoothness_rollout_steps: int = 0,
     ):
         from configs.data import INDEX_COLUMNS
         from src.data.preprocess import observed_mask_columns
@@ -116,6 +117,16 @@ class LSTMDataset(Dataset):
         self.categorical_features = categorical_features or []
         self.use_grud_missingness = use_grud_missingness
         self.lag_indices = lag_indices or {}  # {lag_num: [feat_idx, ...]}
+        # Decoupled smoothness-penalty rollout (see LSTMModel._rollout_extension /
+        # training_step): when >0, each sample also carries up to this many real
+        # future rows immediately following its base window (same group, same
+        # precomputed feature/GRU-D arrays -- just sliced further), purely so the
+        # smoothness penalty can be computed over a longer self-generated horizon
+        # without needing sequence_length itself to grow (which costs real
+        # accuracy -- see the lstm_11/12/13 experiments this was built to fix).
+        # 0 (default) = no lookahead tensors built at all, zero memory/compute
+        # cost, existing behavior unchanged.
+        self.smoothness_rollout_steps = smoothness_rollout_steps
 
         # Separate continuous features (to be scaled) from categorical (kept as int codes)
         continuous_features = [f for f in features if f not in self.categorical_features]
@@ -245,6 +256,16 @@ class LSTMDataset(Dataset):
         self.grud_deltas = []       # GRU-D time-since-last-observed per feature
         self.grud_last_obs = []     # GRU-D last true observed value per feature
         self.group_info = []
+        build_lookahead = self.smoothness_rollout_steps > 0
+        if build_lookahead:
+            self.lookahead_x = []
+            self.lookahead_cat = []
+            self.lookahead_grud_masks = []
+            self.lookahead_grud_deltas = []
+            self.lookahead_grud_last_obs = []
+            self.lookahead_valid = []
+            self.lookahead_y = []            # real targets at each lookahead step (supervision)
+            self.lookahead_target_obs = []    # per-step, per-target observed mask
 
         # Group by the group_ids columns
         for group_name, group_data in data.groupby(self.group_ids):
@@ -284,6 +305,40 @@ class LSTMDataset(Dataset):
                 self.grud_last_obs.append(torch.FloatTensor(self.grud_last_obs_full[start_pos:start_pos + sequence_length]))
                 self.group_info.append(group_name)
 
+                if build_lookahead:
+                    # Real rows immediately after the base window, same group,
+                    # up to smoothness_rollout_steps of them (fewer near the
+                    # group's end) -- zero-padded to a fixed length with a
+                    # companion valid mask so batching stays regular.
+                    la_start = start_pos + sequence_length
+                    n_avail = max(0, min(self.smoothness_rollout_steps, group_size - (i + sequence_length)))
+                    K = self.smoothness_rollout_steps
+                    la_x = np.zeros((K, self.X_cont_scaled.shape[1]), dtype=np.float32)
+                    la_cat = np.zeros((K, self.X_cat.shape[1]), dtype=np.int64)
+                    la_gm = np.zeros((K, self.grud_mask_full.shape[1]), dtype=np.float32)
+                    la_gd = np.zeros((K, self.grud_delta_full.shape[1]), dtype=np.float32)
+                    la_go = np.zeros((K, self.grud_last_obs_full.shape[1]), dtype=np.float32)
+                    la_valid = np.zeros(K, dtype=np.float32)
+                    la_y = np.zeros((K, self.y_scaled.shape[1]), dtype=np.float32)
+                    la_obs = np.zeros((K, self._obs_mask.shape[1]), dtype=np.float32)
+                    if n_avail > 0:
+                        la_x[:n_avail] = self.X_cont_scaled[la_start:la_start + n_avail]
+                        la_cat[:n_avail] = self.X_cat[la_start:la_start + n_avail]
+                        la_gm[:n_avail] = self.grud_mask_full[la_start:la_start + n_avail]
+                        la_gd[:n_avail] = self.grud_delta_full[la_start:la_start + n_avail]
+                        la_go[:n_avail] = self.grud_last_obs_full[la_start:la_start + n_avail]
+                        la_valid[:n_avail] = 1.0
+                        la_y[:n_avail] = self.y_scaled[la_start:la_start + n_avail]
+                        la_obs[:n_avail] = self._obs_mask[la_start:la_start + n_avail]
+                    self.lookahead_y.append(torch.FloatTensor(la_y))
+                    self.lookahead_target_obs.append(torch.FloatTensor(la_obs))
+                    self.lookahead_x.append(torch.FloatTensor(la_x))
+                    self.lookahead_cat.append(torch.LongTensor(la_cat))
+                    self.lookahead_grud_masks.append(torch.FloatTensor(la_gm))
+                    self.lookahead_grud_deltas.append(torch.FloatTensor(la_gd))
+                    self.lookahead_grud_last_obs.append(torch.FloatTensor(la_go))
+                    self.lookahead_valid.append(torch.FloatTensor(la_valid))
+
         self.X_sequences = torch.stack(self.X_sequences)
         self.cat_sequences = torch.stack(self.cat_sequences)
         self.y_sequences = torch.stack(self.y_sequences)
@@ -292,12 +347,21 @@ class LSTMDataset(Dataset):
         self.grud_masks = torch.stack(self.grud_masks)
         self.grud_deltas = torch.stack(self.grud_deltas)
         self.grud_last_obs = torch.stack(self.grud_last_obs)
+        if build_lookahead:
+            self.lookahead_x = torch.stack(self.lookahead_x)
+            self.lookahead_cat = torch.stack(self.lookahead_cat)
+            self.lookahead_grud_masks = torch.stack(self.lookahead_grud_masks)
+            self.lookahead_grud_deltas = torch.stack(self.lookahead_grud_deltas)
+            self.lookahead_grud_last_obs = torch.stack(self.lookahead_grud_last_obs)
+            self.lookahead_valid = torch.stack(self.lookahead_valid)
+            self.lookahead_y = torch.stack(self.lookahead_y)
+            self.lookahead_target_obs = torch.stack(self.lookahead_target_obs)
 
     def __len__(self):
         return len(self.X_sequences)
 
     def __getitem__(self, idx):
-        return {
+        item = {
             'x': self.X_sequences[idx],
             'cat': self.cat_sequences[idx],
             'y': self.y_sequences[idx],
@@ -308,6 +372,18 @@ class LSTMDataset(Dataset):
             'grud_last_obs': self.grud_last_obs[idx],
             'group': self.group_info[idx]
         }
+        if self.smoothness_rollout_steps > 0:
+            item.update({
+                'lookahead_x': self.lookahead_x[idx],
+                'lookahead_cat': self.lookahead_cat[idx],
+                'lookahead_grud_mask': self.lookahead_grud_masks[idx],
+                'lookahead_grud_delta': self.lookahead_grud_deltas[idx],
+                'lookahead_grud_last_obs': self.lookahead_grud_last_obs[idx],
+                'lookahead_valid': self.lookahead_valid[idx],
+                'lookahead_y': self.lookahead_y[idx],
+                'lookahead_target_obs': self.lookahead_target_obs[idx],
+            })
+        return item
 
 
 class LSTMModel(LightningModule):
@@ -336,6 +412,13 @@ class LSTMModel(LightningModule):
         use_grud_missingness: bool = False,
         grud_feature_indices: Optional[List[int]] = None,
         lag_indices: Optional[Dict[int, List[int]]] = None,
+        lag_feedback_alpha: Optional[float] = None,
+        use_scheduled_sampling: bool = False,
+        scheduled_sampling_max_prob: float = 0.5,
+        scheduled_sampling_ramp_epochs: int = 50,
+        smoothness_weight: float = 0.0,
+        spectral_weight: float = 0.0,
+        extension_supervised_weight: float = 0.0,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -357,6 +440,72 @@ class LSTMModel(LightningModule):
         # with the model's own predictions instead of ground-truth values.
         self.lag_indices = lag_indices or {}
         self.has_lag_features = bool(self.lag_indices)
+
+        # Optional EMA damping applied to the model's own predictions before
+        # they're fed back in as the next step's lag features during
+        # autoregressive inference (not used during teacher-forced training).
+        # None (default) = raw feedback, unchanged prior behavior. When set
+        # (0 < alpha <= 1), smoothed_t = alpha*pred_t + (1-alpha)*smoothed_{t-1}
+        # -- lower alpha damps more. Experimental knob for taming autoregressive
+        # oscillation/divergence; see LSTMModel.forward().
+        self.lag_feedback_alpha = lag_feedback_alpha
+
+        # Scheduled sampling (Bengio et al.): during teacher-forced training,
+        # ramp a per-sample probability of using the model's own prior-step
+        # prediction instead of the ground-truth lag value, so the model
+        # practices recovering from its own errors instead of only ever
+        # seeing ground truth -- exposure bias mitigation for the
+        # autoregressive rollout. Off by default (prob always 0 -> identical
+        # to prior behavior). See forward()'s sampling_prob and
+        # _scheduled_sampling_prob().
+        self.use_scheduled_sampling = use_scheduled_sampling
+        self.scheduled_sampling_max_prob = scheduled_sampling_max_prob
+        self.scheduled_sampling_ramp_epochs = scheduled_sampling_ramp_epochs
+        if self.use_scheduled_sampling:
+            logging.info(
+                "LSTMModel: scheduled sampling ENABLED (ramps to max_prob=%.2f over %d epochs)",
+                scheduled_sampling_max_prob, scheduled_sampling_ramp_epochs,
+            )
+
+        # Smoothness regularization (curvature/second-difference penalty on the
+        # model's own multi-step self-fed rollout during training): discourages
+        # the period-2 oscillation ("sawtooth") found in ~30% of WITCH/IMAGE
+        # autoregressive rollouts, concentrated in Coal/Gas/CO2 (2026-08-14
+        # investigation) -- distinct from lag_feedback_alpha (an inference-time
+        # EMA on fed-back predictions, tested and found ineffective on this
+        # exact issue) in that this is a training-time loss term, shaping the
+        # learned dynamics themselves rather than post-hoc damping them.
+        # Requires sequence_length >= 3 (needs 3 consecutive self-generated
+        # predictions to form one second difference) and the step-by-step path
+        # (GRU-D and/or scheduled sampling enabled) -- see training_step().
+        # Off by default (0.0 = no behavior change).
+        self.smoothness_weight = smoothness_weight
+
+        # Spectral penalty + extension-step supervision (2026-08-14, superseding
+        # the plain smoothness_weight curvature penalty above): applied on the
+        # same decoupled lookahead rollout as smoothness_weight (see
+        # LSTMDataset.smoothness_rollout_steps, LSTMModel._rollout_extension()),
+        # but two changes based on a follow-up spectral diagnostic:
+        #   1. extension_supervised_weight: real ground-truth MSE loss at each
+        #      lookahead step, not just an unsupervised penalty on the model's
+        #      own output -- the lstm_14 experiment showed an unsupervised
+        #      smoothness-only signal over a self-fed horizon teaches the model
+        #      to collapse toward a flat trajectory (trivially minimizes
+        #      curvature) rather than track real dynamics, since it never gets
+        #      corrected by real targets during that self-fed segment.
+        #   2. spectral_weight: penalizes only the Nyquist-frequency (period-2
+        #      alternation) share of the lookahead rollout's spectral energy,
+        #      instead of raw curvature -- a diagnostic (see
+        #      experiments/diagnose_spectral_content.py) found the sawtooth's
+        #      apparent prevalence by a sign-flip-counting metric is misleading
+        #      for some targets (e.g. CO2): high sign-flip rate but low actual
+        #      alternation-frequency energy, meaning a blanket curvature penalty
+        #      (smoothness_weight) was likely suppressing real trend curvature
+        #      on those targets rather than the fake oscillation, which is the
+        #      leading explanation for why lstm_11-14 all hurt rollout accuracy.
+        # Both off by default (0.0 = no behavior change); see training_step().
+        self.spectral_weight = spectral_weight
+        self.extension_supervised_weight = extension_supervised_weight
 
         # Register placeholder buffers so load_from_checkpoint can find them.
         # Actual values are set by set_lag_scale_buffers() after construction.
@@ -509,13 +658,18 @@ class LSTMModel(LightningModule):
             col += 1
         return torch.cat(parts, dim=-1)
 
-    def _inject_lag_predictions(self, u_t, past_preds):
+    def _inject_lag_predictions(self, u_t, past_preds, sample_mask=None):
         """Overwrite lag-feature positions in ``u_t`` with model predictions.
 
         Args:
             u_t: [batch, exogenous_size] — will be modified **in-place**.
             past_preds: list of past y-scaled predictions, most recent last.
                         Length must be >= self._max_lag.
+            sample_mask: optional [batch] bool tensor. When given, only rows
+                where True get the prediction; others keep u_t's existing
+                value (dataframe ground truth). None = inject for every row
+                (the autoregressive-inference case). Used for scheduled
+                sampling during training -- see forward()'s sampling_prob.
         """
         for k, (x_idx, y_idx, lag_num, scale, offset) in enumerate(zip(
             self._lag_x_indices, self._lag_y_indices, self._lag_nums,
@@ -525,18 +679,34 @@ class LSTMModel(LightningModule):
             if lag > len(past_preds):
                 continue  # not enough history yet — keep dataframe value
             pred_y = past_preds[-lag][:, y_idx.item()]  # [batch]
-            u_t[:, x_idx.item()] = pred_y * scale + offset
+            new_val = pred_y * scale + offset
+            if sample_mask is None:
+                u_t[:, x_idx.item()] = new_val
+            else:
+                u_t[:, x_idx.item()] = torch.where(sample_mask, new_val, u_t[:, x_idx.item()])
 
     def forward(self, exogenous_seq, mask=None, teacher_forcing=True, cat_indices=None,
-                grud_mask=None, grud_delta=None, grud_last_obs=None):
+                grud_mask=None, grud_delta=None, grud_last_obs=None, return_all_timesteps=False,
+                sampling_prob=0.0, return_state=False):
         """
         Step-by-step LSTM unrolling with lag features in u_t.
 
         During training (teacher_forcing=True) the lag columns in
         exogenous_seq contain ground-truth shifted targets from the
         dataframe — correct for supervised learning, so (unless GRU-D is
-        enabled) the whole sequence can run through the LSTM in one batched
-        shot instead of stepping timestep by timestep.
+        enabled, or sampling_prob>0 -- see below) the whole sequence can run
+        through the LSTM in one batched shot instead of stepping timestep by
+        timestep.
+
+        Scheduled sampling (sampling_prob>0, only meaningful when
+        teacher_forcing=True): at each step, per-sample, with probability
+        sampling_prob the lag columns get the model's own prior-step
+        prediction instead of the ground-truth value, same mechanism the
+        autoregressive-inference path already uses. Forces the step-by-step
+        path even without GRU-D, same reasoning as GRU-D forcing it: the
+        per-sample injection can't happen in the single batched LSTM call.
+        Exposes the model to its own errors during training instead of only
+        ever seeing ground truth, targeting exposure bias in the rollout.
 
         During inference (teacher_forcing=False) the lag columns are
         overwritten with the model's own predictions (converted from
@@ -556,6 +726,23 @@ class LSTMModel(LightningModule):
             cat_indices: Categorical indices [batch_size, seq_len, num_cat_features]
             grud_mask/grud_delta/grud_last_obs: [batch_size, seq_len, grud_feature_dim], only
                 used when self.use_grud_missingness.
+            return_all_timesteps: If True, return every in-window step's prediction
+                ([batch_size, seq_len, output_size]) instead of just the last one.
+                Only meaningful on the step-by-step path (teacher_forcing=False with
+                lag features and/or GRU-D) -- that's what makes a genuine multi-year
+                autoregressive rollout usable from a single forward() call: feed a
+                whole (Model, Scenario, Region) group's real Year-ordered history as
+                one sequence and read off every year's prediction, each one having
+                been produced from the model's own prior-step predictions rather
+                than ground truth. See experiments/inference_for_one_region.py's
+                _infer_lstm for the caller.
+            return_state: If True, additionally return a dict with the base window's
+                final (hidden, cell) LSTM state and its past_preds ring buffer, as
+                (result, state). Used by training_step() to seed
+                _rollout_extension() for the decoupled smoothness-penalty rollout --
+                lets that continue past the base window without recomputing it.
+                Only meaningful on the step-by-step path (same constraint as
+                return_all_timesteps).
         """
         batch_size, seq_len, _ = exogenous_seq.size()
 
@@ -568,8 +755,27 @@ class LSTMModel(LightningModule):
             self.use_grud_missingness
             and grud_mask is not None and grud_delta is not None and grud_last_obs is not None
         )
+        # Scheduled sampling needs a per-sample injection decision at each step,
+        # which the single batched LSTM call below can't do -- forces the
+        # step-by-step path, same reasoning as GRU-D.
+        use_scheduled_sampling = self.has_lag_features and teacher_forcing and sampling_prob > 0
+        fast_path_eligible = (
+            not use_grud and not use_scheduled_sampling and (not self.has_lag_features or teacher_forcing)
+        )
 
-        if not use_grud and (not self.has_lag_features or teacher_forcing):
+        if return_all_timesteps and fast_path_eligible:
+            raise ValueError(
+                "return_all_timesteps=True requires the step-by-step path (teacher_forcing=False "
+                "with lag features and/or GRU-D enabled) -- the fast batched path only ever "
+                "produces one prediction per sequence."
+            )
+        if return_state and fast_path_eligible:
+            raise ValueError(
+                "return_state=True requires the step-by-step path (GRU-D and/or scheduled "
+                "sampling enabled) -- the fast batched path never builds a past_preds ring buffer."
+            )
+
+        if fast_path_eligible:
             # Fast batched path: either no lag features at all, or the lag
             # columns already hold correct ground-truth values (teacher
             # forcing) -- no need to step through timesteps one at a time.
@@ -598,15 +804,20 @@ class LSTMModel(LightningModule):
         cell = None
         predictions = []
         past_preds = []  # ring buffer of y-scaled predictions for lag injection
+        smoothed_pred = None  # running EMA state, only used when lag_feedback_alpha is set
 
         for t in range(seq_len):
             u_t = exogenous_seq[:, t, :].clone()  # clone so we can modify
 
-            # Overwrite lag positions with model's own past predictions
-            # (autoregressive inference only -- teacher forcing keeps the
-            # ground-truth lag values already present in u_t).
+            # Overwrite lag positions with model's own past predictions.
+            # Autoregressive inference: every sample. Scheduled sampling
+            # during training: a random per-sample subset (rest keep the
+            # dataframe's ground-truth lag values, standard teacher forcing).
             if self.has_lag_features and not teacher_forcing and past_preds:
                 self._inject_lag_predictions(u_t, past_preds)
+            elif use_scheduled_sampling and past_preds:
+                sample_mask = torch.rand(batch_size, device=u_t.device) < sampling_prob
+                self._inject_lag_predictions(u_t, past_preds, sample_mask=sample_mask)
 
             if use_grud:
                 delta_t = grud_delta[:, t, :]      # [batch_size, grud_feature_dim]
@@ -638,18 +849,98 @@ class LSTMModel(LightningModule):
                 current_pred = self.dense(lstm_out[:, 0, :])
 
             predictions.append(current_pred)
-            past_preds.append(current_pred.detach())
+            if self.lag_feedback_alpha is not None:
+                raw = current_pred.detach()
+                smoothed_pred = raw if smoothed_pred is None else (
+                    self.lag_feedback_alpha * raw + (1 - self.lag_feedback_alpha) * smoothed_pred
+                )
+                past_preds.append(smoothed_pred)
+            else:
+                past_preds.append(current_pred.detach())
 
-        # Optional forecast step
-        if getattr(self, "target_offset", 0) and self.target_offset > 0:
+        # Base window's final state, captured here (before any optional forecast
+        # step below) so training_step() can hand it to _rollout_extension() to
+        # continue the rollout past the base window for the smoothness penalty,
+        # without recomputing these steps.
+        state = {"hidden": hidden, "cell": cell, "past_preds": list(past_preds)} if return_state else None
+
+        if return_all_timesteps:
+            result = torch.stack(predictions, dim=1)  # [batch_size, seq_len, output_size]
+        elif getattr(self, "target_offset", 0) and self.target_offset > 0:
+            # Optional forecast step
             u_forecast = exogenous_seq[:, -1, :].clone()
             if self.has_lag_features and not teacher_forcing and past_preds:
                 self._inject_lag_predictions(u_forecast, past_preds)
             v_t = u_forecast.unsqueeze(1)
             lstm_out2, _ = self.lstm(v_t, (hidden, cell) if hidden is not None else None)
-            return self.dense(lstm_out2[:, 0, :])
+            result = self.dense(lstm_out2[:, 0, :])
+        else:
+            result = predictions[-1]
 
-        return predictions[-1]
+        return (result, state) if return_state else result
+
+    def _rollout_extension(self, hidden, cell, past_preds, lookahead_x, lookahead_cat=None,
+                            lookahead_grud_mask=None, lookahead_grud_delta=None,
+                            lookahead_grud_last_obs=None):
+        """Continue the autoregressive rollout past the base training window, purely to
+        compute the smoothness penalty (see training_step()) over a horizon decoupled from
+        sequence_length -- always self-feeds predictions into lag positions (like inference
+        or unconditional scheduled sampling), never teacher-forced, and does not affect the
+        primary supervised loss. This is what lets the base window stay at the accuracy-
+        optimal sequence_length (e.g. 2, matching lstm_09) while still penalizing
+        oscillation over a longer horizon closer to the real ~17-step inference rollout
+        (see the lstm_11/12/13 experiments this was built to fix -- bumping
+        sequence_length itself to get room for the penalty cost real accuracy).
+
+        Args:
+            hidden, cell: LSTM state from forward(..., return_state=True)'s base window.
+            past_preds: that same call's past_preds ring buffer (list, mutated in place).
+            lookahead_x/lookahead_cat/lookahead_grud_*: [batch, K, ...] real future
+                features from the same group, immediately following the base window
+                (see LSTMDataset's smoothness_rollout_steps). Zero-padded past each
+                sample's group boundary -- caller must mask with lookahead_valid before
+                using the returned predictions (padded steps are meaningless, not zero).
+
+        Returns:
+            [batch, K, output_size] y-scaled predictions, one per lookahead step.
+        """
+        batch_size, K, _ = lookahead_x.size()
+        use_grud = (
+            self.use_grud_missingness
+            and lookahead_grud_mask is not None and lookahead_grud_delta is not None
+            and lookahead_grud_last_obs is not None
+        )
+        emb = self._embed_categoricals(lookahead_cat) if lookahead_cat is not None else None
+
+        predictions = []
+        for t in range(K):
+            u_t = lookahead_x[:, t, :].clone()
+            if emb is not None:
+                u_t = torch.cat([u_t, emb[:, t, :]], dim=-1)
+
+            if self.has_lag_features and past_preds:
+                self._inject_lag_predictions(u_t, past_preds)
+
+            if use_grud:
+                delta_t = lookahead_grud_delta[:, t, :]
+                mask_t = lookahead_grud_mask[:, t, :]
+                last_obs_t = lookahead_grud_last_obs[:, t, :]
+                gamma_x_t = torch.exp(-F.relu(self.grud_gamma_x_weight * delta_t + self.grud_gamma_x_bias))
+                u_t_grud_current = u_t.index_select(1, self.grud_feature_indices)
+                x_hat_t = mask_t * u_t_grud_current + (1 - mask_t) * gamma_x_t * last_obs_t
+                u_t = u_t.index_copy(1, self.grud_feature_indices, x_hat_t)
+
+                gamma_h_t = torch.exp(-F.relu(self.grud_gamma_h(delta_t)))
+                hidden = gamma_h_t.unsqueeze(0) * hidden
+                cell = gamma_h_t.unsqueeze(0) * cell
+
+            v_t = u_t.unsqueeze(1)
+            lstm_out, (hidden, cell) = self.lstm(v_t, (hidden, cell))
+            current_pred = self.dense(lstm_out[:, 0, :])
+            predictions.append(current_pred)
+            past_preds.append(current_pred.detach())  # same detach convention as forward()
+
+        return torch.stack(predictions, dim=1)  # [batch, K, output_size]
 
     @staticmethod
     def _masked_mse(y_hat, y, target_obs):
@@ -657,18 +948,127 @@ class LSTMModel(LightningModule):
         sq_err = (y_hat - y) ** 2
         return (sq_err * target_obs).sum() / target_obs.sum().clamp(min=1)
 
+    def _scheduled_sampling_prob(self) -> float:
+        """Current per-sample sampling probability, linearly ramped by epoch."""
+        if not self.use_scheduled_sampling:
+            return 0.0
+        progress = min(1.0, self.current_epoch / max(1, self.scheduled_sampling_ramp_epochs))
+        return progress * self.scheduled_sampling_max_prob
+
     def training_step(self, batch, batch_idx):
         x, y, mask = batch['x'], batch['y'], batch['mask']
         cat = batch.get('cat', None)
         target_obs = batch.get('target_obs', None)
         grud_kwargs = self._grud_kwargs(batch)
+        sampling_prob = self._scheduled_sampling_prob()
+        if self.use_scheduled_sampling:
+            self.log('scheduled_sampling_prob', sampling_prob, prog_bar=False, sync_dist=True)
 
-        y_hat = self(x, mask, teacher_forcing=True, cat_indices=cat, **grud_kwargs)
+        # Decoupled rollout extension (preferred when the dataset built lookahead
+        # tensors, i.e. LSTMTrainerConfig.smoothness_rollout_steps > 0): continues
+        # the rollout past the base window using real future exogenous features,
+        # so the base window itself doesn't need to grow just to fit a penalty.
+        # Any of the three lookahead-based loss terms (smoothness_weight,
+        # spectral_weight, extension_supervised_weight) can request this path.
+        # Falls back to the older same-window curvature penalty (needs
+        # sequence_length>=3) when no lookahead tensors are present, e.g.
+        # older configs/checkpoints that only set smoothness_weight.
+        wants_lookahead = self.smoothness_weight > 0 or self.spectral_weight > 0 or self.extension_supervised_weight > 0
+        has_lookahead = wants_lookahead and 'lookahead_x' in batch
+        want_all_steps = self.smoothness_weight > 0 and not has_lookahead and x.size(1) >= 3
+
+        if has_lookahead:
+            y_hat, state = self(x, mask, teacher_forcing=True, cat_indices=cat, sampling_prob=sampling_prob,
+                                 return_state=True, **grud_kwargs)
+        else:
+            y_hat_all = self(x, mask, teacher_forcing=True, cat_indices=cat, sampling_prob=sampling_prob,
+                              return_all_timesteps=want_all_steps, **grud_kwargs)
+            y_hat = y_hat_all[:, -1, :] if want_all_steps else y_hat_all
+
         if target_obs is not None:
             loss = self._masked_mse(y_hat, y, target_obs)
         else:
             loss = F.mse_loss(y_hat, y)
         self.log('train_loss', loss, prog_bar=True, sync_dist=True)
+
+        if has_lookahead:
+            ext_preds = self._rollout_extension(
+                state["hidden"], state["cell"], state["past_preds"],
+                batch["lookahead_x"], lookahead_cat=batch.get("lookahead_cat"),
+                lookahead_grud_mask=batch.get("lookahead_grud_mask"),
+                lookahead_grud_delta=batch.get("lookahead_grud_delta"),
+                lookahead_grud_last_obs=batch.get("lookahead_grud_last_obs"),
+            )  # [batch, K, output_size]
+            valid = batch["lookahead_valid"]  # [batch, K], 1.0 = real row, 0.0 = padding
+
+            if self.smoothness_weight > 0:
+                # Older unsupervised curvature penalty (kept for backward
+                # compatibility / reproducing lstm_11-14) -- bridges in the base
+                # window's own last prediction so the penalty also covers the
+                # boundary, not just the extension's interior.
+                full_traj = torch.cat([y_hat.unsqueeze(1), ext_preds], dim=1)  # [batch, K+1, output]
+                full_valid = torch.cat([torch.ones_like(valid[:, :1]), valid], dim=1)  # [batch, K+1]
+                second_diff = full_traj[:, 2:, :] - 2 * full_traj[:, 1:-1, :] + full_traj[:, :-2, :]
+                term_valid = (full_valid[:, :-2] * full_valid[:, 1:-1] * full_valid[:, 2:]).unsqueeze(-1)
+                term_valid = term_valid.expand_as(second_diff)
+                smoothness_penalty = (second_diff ** 2 * term_valid).sum() / term_valid.sum().clamp(min=1)
+                self.log('train_smoothness_penalty', smoothness_penalty, prog_bar=False, sync_dist=True)
+                loss = loss + self.smoothness_weight * smoothness_penalty
+
+            if self.extension_supervised_weight > 0:
+                # Real ground-truth MSE at each lookahead step -- rewards
+                # accuracy over a self-fed horizon directly, unlike the
+                # unsupervised penalties above, which lstm_14 showed can teach
+                # the model to collapse toward a flat trajectory during
+                # self-feeding instead of tracking real dynamics (no real
+                # target ever corrects it there). Masked by both step validity
+                # (padding near a group's end) and per-target observedness.
+                lookahead_y = batch["lookahead_y"]
+                obs = batch["lookahead_target_obs"] * valid.unsqueeze(-1)
+                sq_err = (ext_preds - lookahead_y) ** 2
+                extension_loss = (sq_err * obs).sum() / obs.sum().clamp(min=1)
+                self.log('train_extension_supervised_loss', extension_loss, prog_bar=False, sync_dist=True)
+                loss = loss + self.extension_supervised_weight * extension_loss
+
+            if self.spectral_weight > 0:
+                # Nyquist-frequency (period-2 alternation) share of the
+                # extension rollout's spectral energy -- unlike the raw
+                # curvature penalty above, this leaves real low/mid-frequency
+                # trend content (including genuine peaks/declines) untouched,
+                # targeting specifically the sawtooth frequency. A diagnostic
+                # (experiments/diagnose_spectral_content.py) found the sawtooth's
+                # apparent prevalence by sign-flip-rate is misleading for some
+                # targets (e.g. CO2: high sign-flip rate but low actual energy
+                # at the alternation frequency) -- the likely reason a blanket
+                # curvature penalty cost so much real accuracy in lstm_11-14.
+                # Only computed on samples with a full K-step valid lookahead
+                # (needed for a clean, evenly-sampled FFT window); padded/
+                # partial samples are skipped for this term only (still
+                # contribute to the supervised loss above via per-step masking).
+                fully_valid = valid.all(dim=1)  # [batch]
+                if fully_valid.any():
+                    seg = ext_preds[fully_valid]  # [n_valid, K, output_size]
+                    seg = seg - seg.mean(dim=1, keepdim=True)
+                    fft = torch.fft.rfft(seg, dim=1)
+                    power = (fft.real ** 2 + fft.imag ** 2)[:, 1:, :]  # drop DC bin
+                    nyquist_power = power[:, -1, :]
+                    total_power = power.sum(dim=1) + 1e-8
+                    spectral_penalty = (nyquist_power / total_power).mean()
+                    self.log('train_spectral_penalty', spectral_penalty, prog_bar=False, sync_dist=True)
+                    loss = loss + self.spectral_weight * spectral_penalty
+        elif want_all_steps:
+            # Second difference across the model's own consecutive self-fed
+            # predictions: pred[t+1] - 2*pred[t] + pred[t-1]. Zero for a
+            # perfectly linear (or constant) trajectory; large for period-2
+            # alternation. Computed on raw model output (y-scaled), unmasked --
+            # this is a regularizer on the model's own dynamics, not a
+            # ground-truth-fit term, so target_obs (which only applies to the
+            # final step) doesn't apply here.
+            second_diff = y_hat_all[:, 2:, :] - 2 * y_hat_all[:, 1:-1, :] + y_hat_all[:, :-2, :]
+            smoothness_penalty = (second_diff ** 2).mean()
+            self.log('train_smoothness_penalty', smoothness_penalty, prog_bar=False, sync_dist=True)
+            loss = loss + self.smoothness_weight * smoothness_penalty
+
         return loss
 
     def validation_step(self, batch, batch_idx):
@@ -793,8 +1193,13 @@ def create_lstm_datasets(
     mask_value: float = -1.0,
     categorical_features: Optional[List[str]] = None,
     use_grud_missingness: bool = False,
+    smoothness_rollout_steps: int = 0,
 ) -> Tuple[LSTMDataset, LSTMDataset]:
-    """Create LSTM datasets for training and validation with proper group handling."""
+    """Create LSTM datasets for training and validation with proper group handling.
+
+    smoothness_rollout_steps: only applied to the *training* dataset (validation_step
+    doesn't use the smoothness penalty) -- see LSTMDataset and LSTMModel.training_step().
+    """
     categorical_features = categorical_features or []
     continuous_features = [f for f in features if f not in categorical_features]
 
@@ -833,6 +1238,7 @@ def create_lstm_datasets(
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
         lag_indices=lag_indices,
+        smoothness_rollout_steps=smoothness_rollout_steps,
     )
 
     val_dataset = LSTMDataset(
@@ -859,9 +1265,23 @@ def create_lstm_dataloaders(
     train_dataset: LSTMDataset,
     val_dataset: LSTMDataset,
     batch_size: int = 32,
-    num_workers: int = 4
+    num_workers: int = 0
 ) -> Tuple[DataLoader, DataLoader]:
-    """Create data loaders for LSTM training."""
+    """Create data loaders for LSTM training.
+
+    2026-08-16: num_workers default dropped 4->0. LSTMDataset fully
+    pre-materializes every sample as in-memory tensors in __init__, so
+    __getitem__ is just tensor slicing -- no I/O or CPU work per item to
+    parallelize across worker processes, meaning num_workers>0 was pure
+    overhead here (extra forked processes, cross-process batch collation),
+    and became a real problem once the lookahead-rollout tensors
+    (smoothness_rollout_steps, see LSTMDataset) roughly 4x'd the dataset's
+    in-memory footprint: each worker's Python refcounting touches on that
+    larger dataset triggered copy-on-write page duplication, pushing 4
+    concurrent training runs to ~15.6/15.7GB RAM used. 0 = single-process,
+    no forking, no duplication -- should be equal or faster here, not just
+    lighter, precisely because there's nothing to parallelize.
+    """
 
     train_loader = DataLoader(
         train_dataset,
@@ -924,6 +1344,12 @@ def create_lstm_model(
         use_grud_missingness=config.use_grud_missingness,
         grud_feature_indices=grud_feature_indices,
         lag_indices=lag_indices,
+        use_scheduled_sampling=config.use_scheduled_sampling,
+        scheduled_sampling_max_prob=config.scheduled_sampling_max_prob,
+        scheduled_sampling_ramp_epochs=config.scheduled_sampling_ramp_epochs,
+        smoothness_weight=config.smoothness_weight,
+        spectral_weight=config.spectral_weight,
+        extension_supervised_weight=config.extension_supervised_weight,
     )
 
 
@@ -1436,6 +1862,22 @@ def train_final_lstm(
     target_offset = best_params.get("target_offset", LSTMTrainerConfig().target_offset)
 
     use_grud_missingness = best_params.get("use_grud_missingness", LSTMTrainerConfig().use_grud_missingness)
+    use_scheduled_sampling = best_params.get("use_scheduled_sampling", LSTMTrainerConfig().use_scheduled_sampling)
+    scheduled_sampling_max_prob = best_params.get(
+        "scheduled_sampling_max_prob", LSTMTrainerConfig().scheduled_sampling_max_prob
+    )
+    scheduled_sampling_ramp_epochs = best_params.get(
+        "scheduled_sampling_ramp_epochs", LSTMTrainerConfig().scheduled_sampling_ramp_epochs
+    )
+    smoothness_weight = best_params.get("smoothness_weight", LSTMTrainerConfig().smoothness_weight)
+    spectral_weight = best_params.get("spectral_weight", LSTMTrainerConfig().spectral_weight)
+    extension_supervised_weight = best_params.get(
+        "extension_supervised_weight", LSTMTrainerConfig().extension_supervised_weight
+    )
+    smoothness_rollout_steps = best_params.get(
+        "smoothness_rollout_steps", LSTMTrainerConfig().smoothness_rollout_steps
+    )
+    _wants_lookahead = smoothness_weight > 0 or spectral_weight > 0 or extension_supervised_weight > 0
 
     # Create datasets: scalers fit on combined_train, applied to monitor
     train_dataset, monitor_dataset, encoded_features, grud_feature_indices = create_lstm_datasets(
@@ -1444,6 +1886,7 @@ def train_final_lstm(
         target_offset=target_offset,
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
+        smoothness_rollout_steps=smoothness_rollout_steps if _wants_lookahead else 0,
     )
     non_numeric_cols = _infer_non_numeric_feature_columns(combined_train, [f for f in features if f not in categorical_features])
 
@@ -1468,6 +1911,12 @@ def train_final_lstm(
         target_offset=target_offset,
         embedding_dim=embedding_dim,
         use_grud_missingness=use_grud_missingness,
+        use_scheduled_sampling=use_scheduled_sampling,
+        scheduled_sampling_max_prob=scheduled_sampling_max_prob,
+        scheduled_sampling_ramp_epochs=scheduled_sampling_ramp_epochs,
+        smoothness_weight=smoothness_weight,
+        spectral_weight=spectral_weight,
+        extension_supervised_weight=extension_supervised_weight,
     )
 
     output_size = len(targets)

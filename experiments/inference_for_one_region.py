@@ -47,6 +47,7 @@ import xgboost as xgb
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from configs.data import (
+    CATEGORICAL_COLUMNS,
     INDEX_COLUMNS,
     NON_FEATURE_COLUMNS,
     N_LAG_FEATURES,
@@ -54,7 +55,7 @@ from configs.data import (
     REGION_CATEGORIES,
     POPULATION_COLUMN,
 )
-from src.data.preprocess import denormalize_by_population
+from src.data.preprocess import denormalize_by_population, set_region_categories
 from src.trainers.evaluation import test_xgb_autoregressively
 from src.utils.run_store import RunStore
 from src.utils.utils import get_run_root
@@ -256,6 +257,37 @@ def find_template_model(cache: pd.DataFrame, region: str, scenarios: list) -> st
     best = counts.index[0]
     logger.info("Template model: %s (has %d/%d scenarios in %s)", best, counts.iloc[0], len(scenarios), region)
     return best
+
+
+def compute_feature_completeness(cache: pd.DataFrame, region: str, models: list) -> dict:
+    """Fraction of candidate input features with real (non-imputed) values, per model, in this region.
+
+    A rollout for a model with low completeness here is relying heavily on
+    borrowed/imputed technology features (see build_model_feature_lookup) rather
+    than that model's own real reported data -- diagnosed (2026-08-14) as the
+    primary driver of severe autoregressive divergence for specific families
+    (GEM, MESSAGEix, TIAM all <=51% here vs. WITCH/REMIND/POLES >80%), though
+    not a fully deterministic rule (GCAM has the lowest completeness of all
+    families checked but did not diverge). Informational only -- does not gate
+    or alter predictions, just flags how much real signal backs them.
+
+    Returns {model: fraction in [0, 1]}, using the same 42-ish candidate
+    feature columns as SCENARIO_FEATURES + model-specific technology columns
+    (everything except index/categorical/target/observed-mask columns).
+    """
+    exclude = set(
+        NON_FEATURE_COLUMNS + INDEX_COLUMNS + CATEGORICAL_COLUMNS + OUTPUT_VARIABLES + ["Step"]
+    )
+    feature_cols = [
+        c for c in cache.columns
+        if c not in exclude and not c.endswith("__observed") and not c.endswith("_is_missing")
+    ]
+    region_data = cache[cache["Region"] == region]
+    completeness = {}
+    for model in models:
+        rows = region_data[region_data["Model"] == model]
+        completeness[model] = float(rows[feature_cols].notna().mean().mean()) if not rows.empty else 0.0
+    return completeness
 
 
 def build_model_feature_lookup(
@@ -471,7 +503,7 @@ def prepare_for_xgb(data: pd.DataFrame, features: list, targets: list, x_scaler)
 # ── Inference dispatch ─────────────────────────────────────────────────────
 
 def run_inference(model_type: str, artifacts: dict, synthetic: pd.DataFrame,
-                  features: list, targets: list):
+                  features: list, targets: list, mc_dropout_samples: int = 0):
     """Run inference, dispatching by model type.
 
     Returns (results_df, preds_original) where results_df has metadata +
@@ -480,7 +512,8 @@ def run_inference(model_type: str, artifacts: dict, synthetic: pd.DataFrame,
     if model_type == "xgb":
         return _infer_xgb(artifacts, synthetic, features, targets)
     if model_type == "lstm":
-        return _infer_lstm(artifacts, synthetic, features, targets)
+        return _infer_lstm(artifacts, synthetic, features, targets,
+                            mc_dropout_samples=mc_dropout_samples)
     if model_type == "tft":
         return _infer_tft(artifacts, synthetic, features, targets)
     raise ValueError(f"Unsupported model type: {model_type}")
@@ -505,12 +538,11 @@ def _infer_xgb(artifacts, synthetic, features, targets):
     return _build_results(test_data, preds_original, targets), preds_original
 
 
-def _infer_lstm(artifacts, synthetic, features, targets):
+def _infer_lstm(artifacts, synthetic, features, targets, mc_dropout_samples: int = 0):
     import torch
     from torch.utils.data import DataLoader
-    from lightning.pytorch import Trainer
     from src.trainers.lstm_trainer import LSTMDataset
-    from src.data.preprocess import add_missingness_indicators, impute_with_train_medians
+    from src.data.preprocess import add_missingness_indicators
 
     data = synthetic.copy()
 
@@ -534,17 +566,15 @@ def _infer_lstm(artifacts, synthetic, features, targets):
 
     # Add Step and DeltaYears if not present
     data["Year"] = data["Year"].astype(int)
+    data = data.sort_values(INDEX_COLUMNS + ["Year"]).reset_index(drop=True)
+    data["_orig_pos"] = np.arange(len(data))  # survives any downstream reindexing
     if "Step" not in data.columns:
-        data = data.sort_values(INDEX_COLUMNS + ["Year"])
         data["Step"] = data.groupby(INDEX_COLUMNS).cumcount().astype("int64")
     if "DeltaYears" not in data.columns:
         data["DeltaYears"] = data.groupby(INDEX_COLUMNS)["Year"].diff().fillna(0).astype(int)
 
     model = artifacts["model"]
-    scaler_X = artifacts["scaler_X"]
     scaler_y = artifacts["scaler_y"]
-    seq_len = artifacts["sequence_length"]
-    target_offset = artifacts["target_offset"]
     config = artifacts["config"]
 
     # Use the features the LSTM was trained with
@@ -558,49 +588,115 @@ def _infer_lstm(artifacts, synthetic, features, targets):
             data[col] = 0.0
 
     lag_indices = model.lag_indices if model.has_lag_features else {}
-    dataset = LSTMDataset(
-        data, all_features, targets,
-        sequence_length=seq_len,
-        target_offset=target_offset,
-        scaler_X=scaler_X, scaler_y=scaler_y,
-        fit_scalers=False,
-        categorical_features=categorical_features,
-        use_grud_missingness=config.use_grud_missingness,
-        lag_indices=lag_indices,
-    )
-    loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=False,
-                        num_workers=1, persistent_workers=False)
 
-    trainer = Trainer(
-        devices=1,
-        accelerator="gpu" if torch.cuda.is_available() else "cpu",
-        enable_progress_bar=False, logger=False,
-    )
-    raw_preds = trainer.predict(model, loader)
-    preds_array = np.vstack([p.cpu().numpy() for p in raw_preds])
-    if preds_array.ndim == 3 and preds_array.shape[1] == 1:
-        preds_array = preds_array.squeeze(axis=1)
-
-    preds_unscaled = scaler_y.inverse_transform(preds_array)
-
-    # Align predictions with data rows (sequence alignment)
+    # Genuine multi-year autoregressive rollout. build_synthetic_data() leaves
+    # every target NaN for years it needs to predict, so a naive .shift()-based
+    # prev_<target> is NaN for the whole horizon -- a single sequence_length=1
+    # pass (the training window size) gives the model's internal step-by-step
+    # lag-injection/GRU-D loop no history to work with, and every year comes out
+    # as roughly the same Model_Family-driven constant.
+    #
+    # Fix: feed each (Model, Scenario, Region) group's *entire* Year-ordered
+    # history as one sequence (sequence_length = that group's row count) with
+    # teacher_forcing=False. The model's own forward() loop then rolls forward
+    # correctly across every year using its own prior predictions (see
+    # LSTMModel.forward's return_all_timesteps option), and GRU-D's mask/delta
+    # continuity is computed over each group's real history instead of being
+    # reset every call. Groups are bucketed by length since LSTMDataset requires
+    # a single sequence_length per construction; this bypasses Trainer.predict()
+    # (which always takes the last timestep only) in favor of a direct model call.
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = model.to(device)
+    model.eval()
     aligned = np.full((len(data), len(targets)), np.nan)
-    pred_idx = 0
-    for _, group_data in data.groupby(INDEX_COLUMNS):
-        group_size = len(group_data)
-        group_indices = group_data.index
-        num_seqs = max(0, group_size - (seq_len + target_offset) + 1)
-        for i in range(num_seqs):
-            if pred_idx < len(preds_unscaled):
-                row_idx = data.index.get_loc(group_indices[i + seq_len - 1 + target_offset])
-                aligned[row_idx] = preds_unscaled[pred_idx]
-                pred_idx += 1
+    # MC-dropout uncertainty (Gal & Ghahramani 2016): re-runs the forward pass
+    # with dropout kept active (model.train(), still under no_grad -- no
+    # BatchNorm in this architecture, so train() mode only toggles the two
+    # nn.Dropout-bearing layers: the inter-LSTM-layer dropout and the dense
+    # head's dropout) and takes the std across samples as a per-prediction
+    # uncertainty proxy. Off by default (mc_dropout_samples=0 preserves the
+    # exact prior single-pass behavior); opt in via --mc-dropout-samples.
+    aligned_std = np.full((len(data), len(targets)), np.nan) if mc_dropout_samples > 0 else None
+
+    sizes = data.groupby(INDEX_COLUMNS)["Year"].transform("size")
+    for group_len in sorted(sizes.unique()):
+        group_len = int(group_len)
+        bucket_data = data[sizes == group_len].sort_values(INDEX_COLUMNS + ["Year"]).reset_index(drop=True)
+        if bucket_data.empty:
+            continue
+
+        group_row_positions = [
+            g["_orig_pos"].tolist() for _, g in bucket_data.groupby(INDEX_COLUMNS, sort=True)
+        ]
+
+        bucket_dataset = LSTMDataset(
+            bucket_data, all_features, targets,
+            sequence_length=group_len, target_offset=0,
+            scaler_X=scaler_X, scaler_y=scaler_y, fit_scalers=False,
+            categorical_features=categorical_features,
+            use_grud_missingness=config.use_grud_missingness,
+            lag_indices=lag_indices,
+        )
+        if len(bucket_dataset) != len(group_row_positions):
+            raise RuntimeError(
+                f"LSTM rollout: {len(bucket_dataset)} sequences from LSTMDataset but "
+                f"{len(group_row_positions)} groups of length {group_len} -- grouping "
+                f"order assumption (pandas groupby sort=True) no longer holds."
+            )
+
+        loader = DataLoader(bucket_dataset, batch_size=config.batch_size, shuffle=False)
+        seq_idx = 0
+        for batch in loader:
+            grud_kwargs = {}
+            if config.use_grud_missingness:
+                grud_kwargs = dict(
+                    grud_mask=batch["grud_mask"].to(device),
+                    grud_delta=batch["grud_delta"].to(device),
+                    grud_last_obs=batch["grud_last_obs"].to(device),
+                )
+            x_dev = batch["x"].to(device)
+            mask_dev = batch["mask"].to(device)
+            cat_dev = batch["cat"].to(device)
+            fwd_kwargs = dict(
+                teacher_forcing=False, cat_indices=cat_dev,
+                return_all_timesteps=True, **grud_kwargs,
+            )
+            if mc_dropout_samples > 0:
+                model.train()  # activate dropout for MC sampling; no BatchNorm in this model
+                with torch.no_grad():
+                    samples = [
+                        model(x_dev, mask_dev, **fwd_kwargs).cpu().numpy()
+                        for _ in range(mc_dropout_samples)
+                    ]  # each [batch, group_len, output_size], y-scaled
+                model.eval()
+                out_np = np.mean(samples, axis=0)
+                std_np = np.std(samples, axis=0)
+            else:
+                with torch.no_grad():
+                    out_np = model(x_dev, mask_dev, **fwd_kwargs).cpu().numpy()
+                std_np = None
+            for b in range(out_np.shape[0]):
+                positions = group_row_positions[seq_idx]
+                preds_unscaled = scaler_y.inverse_transform(out_np[b])  # [group_len, output_size]
+                if std_np is not None:
+                    # scaler_y is linear (StandardScaler/MinMaxScaler), so std scales by
+                    # the same per-feature factor as the mean -- inverse_transform(std)
+                    # would incorrectly re-apply the additive offset, so scale manually.
+                    scale = getattr(scaler_y, "scale_", None)
+                    preds_std_unscaled = std_np[b] * scale if scale is not None else std_np[b]
+                for t, pos in enumerate(positions):
+                    aligned[pos] = preds_unscaled[t]
+                    if std_np is not None:
+                        aligned_std[pos] = preds_std_unscaled[t]
+                seq_idx += 1
 
     logger.info("LSTM predictions aligned: %d/%d rows have values",
                 (~np.isnan(aligned[:, 0])).sum(), len(data))
 
     aligned = denormalize_by_population(aligned, data[POPULATION_COLUMN].values)
-    return _build_results(data, aligned, targets), aligned
+    if aligned_std is not None:
+        aligned_std = denormalize_by_population(aligned_std, data[POPULATION_COLUMN].values)
+    return _build_results(data, aligned, targets, preds_std=aligned_std), aligned
 
 
 def _infer_tft(artifacts, synthetic, features, targets):
@@ -702,12 +798,26 @@ def _infer_tft(artifacts, synthetic, features, targets):
     return _build_results(data, aligned, targets), aligned
 
 
-def _build_results(test_data, preds_original, targets):
-    """Build results DataFrame from test_data metadata + predictions."""
+def _build_results(test_data, preds_original, targets, preds_std=None):
+    """Build results DataFrame from test_data metadata + predictions.
+
+    preds_std: optional [rows, len(targets)] MC-dropout std (see _infer_lstm),
+    added as pred_std_<target> columns when given.
+    """
     results = test_data[["Model", "Model_Family", "Scenario", "Scenario_Category", "Region", "Year"]].copy()
     results["Year"] = results["Year"].astype(int)
     for i, t in enumerate(targets):
-        results[f"pred_{t}"] = preds_original[:, i]
+        col = preds_original[:, i]
+        # Physical-plausibility clamp: every target except CO2 is a physical
+        # quantity (energy PJ/yr or CH4/N2O Mt/yr) that cannot be negative.
+        # CO2 is left unclamped since net-negative-emissions scenarios are
+        # legitimate. Doesn't fix rollout divergence itself, just stops the
+        # most implausible failure mode (e.g. negative Gas) cheaply.
+        if t != "Emissions|CO2":
+            col = np.clip(col, 0, None)
+        results[f"pred_{t}"] = col
+        if preds_std is not None:
+            results[f"pred_std_{t}"] = preds_std[:, i]
     return results
 
 
@@ -721,6 +831,7 @@ def plot_inference_trajectories(
     targets: list,
     output_path: str,
     title: str = "",
+    completeness_by_model: dict = None,
 ):
     """Plot a 3x3 trajectory grid for inference results.
 
@@ -729,7 +840,16 @@ def plot_inference_trajectories(
       - Synthetic only: dashed pred line.
 
     One color per family, single figure legend.
+
+    completeness_by_model: optional {model: fraction in [0,1]} from
+    compute_feature_completeness(). When given, pred lines for
+    low-completeness models (<40% real features) are drawn fainter and
+    labeled "[thin data]" in the legend -- informational only, doesn't
+    change the underlying values. See compute_feature_completeness for why
+    (diverging families were found to correlate with thin real-feature
+    coverage, though not perfectly -- treat as a flag, not a verdict).
     """
+    completeness_by_model = completeness_by_model or {}
     fig, axes = plt.subplots(PLOT_GRID_ROWS, PLOT_GRID_COLS, figsize=TRAJECTORY_GRID_FIGSIZE)
     plt.rcParams.update({"font.size": PLOT_FONT_SIZE})
     if title:
@@ -769,19 +889,31 @@ def plot_inference_trajectories(
             years = pred_rows["Year"].values
             pred_vals = pred_rows[f"pred_{target}"].values
 
+            # Thin-data flag: dim the pred line and mark the legend when this
+            # model's rollout is backed by mostly borrowed/imputed features
+            # rather than real reported data (see compute_feature_completeness).
+            completeness = completeness_by_model.get(model)
+            thin_data = completeness is not None and completeness < 0.4
+            pred_alpha = 0.3 if thin_data else (0.7 if has_gt else 0.5)
+            pred_label_suffix = " [thin data]" if thin_data else ""
+
             if has_gt:
                 gt_rows = ground_truth[
                     (ground_truth["Model"] == model) & (ground_truth["Scenario"] == scenario)
                 ].sort_values("Year")
+                gt_years = gt_rows["Year"].values
                 gt_vals = gt_rows[target].values
 
-                ax.plot(years, gt_vals, color=color, linestyle="-", alpha=0.7, linewidth=1.5,
+                # Actual and predicted series can now cover different year ranges
+                # (e.g. ground truth starting earlier than the rollout's first fed
+                # year) -- plot each against its own Year array, not a shared one.
+                ax.plot(gt_years, gt_vals, color=color, linestyle="-", alpha=0.7, linewidth=1.5,
                         label=f"{model} (actual)" if idx == 0 else None)
-                ax.plot(years, pred_vals, color=color, linestyle="--", alpha=0.7, linewidth=1.5,
-                        label=f"{family} (pred)" if idx == 0 else None)
+                ax.plot(years, pred_vals, color=color, linestyle="--", alpha=pred_alpha, linewidth=1.5,
+                        label=f"{family} (pred){pred_label_suffix}" if idx == 0 else None)
             else:
-                ax.plot(years, pred_vals, color=color, linestyle="--", alpha=0.5, linewidth=1.5,
-                        label=f"{family} (pred)" if idx == 0 else None)
+                ax.plot(years, pred_vals, color=color, linestyle="--", alpha=pred_alpha, linewidth=1.5,
+                        label=f"{family} (pred){pred_label_suffix}" if idx == 0 else None)
 
         # Axis styling
         unit = OUTPUT_UNITS[idx] if idx < len(OUTPUT_UNITS) else ""
@@ -828,6 +960,15 @@ def main():
     parser.add_argument("--template-model", default=None,
                         help="Model to use as scenario template (default: auto-detect best)")
     parser.add_argument("--output-dir", default=None, help="Output directory (default: auto)")
+    parser.add_argument("--lag-feedback-alpha", type=float, default=None,
+                        help="LSTM only, experimental: EMA-damp the model's own predictions before "
+                             "feeding them back as next-step lag features during rollout (0<alpha<=1, "
+                             "lower = more damping). Default None = raw feedback, unchanged behavior.")
+    parser.add_argument("--mc-dropout-samples", type=int, default=0,
+                        help="LSTM only, experimental: run inference N times with dropout kept "
+                             "active (MC-dropout, Gal & Ghahramani 2016) and report per-prediction "
+                             "std as pred_std_<target> columns, as an uncertainty proxy. Default 0 "
+                             "= off, single deterministic pass (unchanged behavior).")
     args = parser.parse_args()
 
     run_id = args.run_id
@@ -840,9 +981,26 @@ def main():
     targets = artifacts["targets"]
     logger.info("Model type: %s", model_type)
 
+    if args.lag_feedback_alpha is not None:
+        if model_type != "lstm":
+            raise ValueError("--lag-feedback-alpha only applies to LSTM runs")
+        artifacts["model"].lag_feedback_alpha = args.lag_feedback_alpha
+        logger.info("LSTM lag-feedback EMA damping enabled: alpha=%s", args.lag_feedback_alpha)
+
     store = RunStore(run_id)
     cache = store.load_processed_data()
     logger.info("Loaded processed data: %d rows", len(cache))
+
+    # REGION_CATEGORIES is populated dynamically (empty at import time) and mutated
+    # in place by set_region_categories -- training populates it from the full
+    # processed dataset (see derive_splits in scripts/train_lstm.py / train_tft.py),
+    # sizing the model's region_embedding table to len(REGION_CATEGORIES) in that
+    # exact sorted order. Reconstruct the same vocabulary here from the same cached
+    # full dataset before any Region encoding/decoding happens, or region codes
+    # silently default to -1 (all regions "unknown") and blow up region_embedding
+    # with an out-of-bounds index.
+    if "Region" in cache.columns:
+        set_region_categories(cache["Region"])
 
     if model_type == "lstm" and not artifacts.get("model_family_categories"):
         raise RuntimeError(
@@ -900,6 +1058,15 @@ def main():
     logger.info("Filters: %d scenarios, %d models (%d families)",
                 len(scenarios), len(filtered_models), model_map["Model_Family"].nunique())
 
+    # Real-feature completeness per model in this region -- informational signal
+    # for how much of each prediction is backed by real vs. borrowed/imputed
+    # technology data (see compute_feature_completeness docstring).
+    completeness_by_model = compute_feature_completeness(cache, region, filtered_models)
+    low_conf = {m: c for m, c in completeness_by_model.items() if c < 0.6}
+    if low_conf:
+        logger.info("Low real-feature completeness (<60%%) for: %s",
+                     {m: f"{c:.0%}" for m, c in sorted(low_conf.items(), key=lambda kv: kv[1])})
+
     # Find or use template model
     template_model = args.template_model or find_template_model(cache, region, scenarios)
 
@@ -932,18 +1099,37 @@ def main():
     synthetic = synthetic[synthetic["Model_Family"].isin(filtered_families)].reset_index(drop=True)
     logger.info("After model filter: %d rows (%d families)", len(synthetic), len(filtered_families))
 
-    # Add lag features
-    synthetic = add_lag_features(synthetic)
-
-    # Extract ground truth (models with real target values)
+    # Extract ground truth (models with real target values) BEFORE the
+    # seeding-consistency strip below, so the "(actual)" comparison line keeps
+    # full real coverage regardless of how the rollout below is seeded.
     gt_mask = synthetic[targets[0]].notna()
     ground_truth = synthetic[gt_mask].copy()
     ground_truth["Year"] = ground_truth["Year"].astype(int)
     gt_models = sorted(ground_truth["Model"].unique())
     logger.info("Ground truth models: %s", gt_models)
 
+    # NOTE (2026-08-14): a uniform cold-start policy was tried here (stripping real
+    # target values from every row, incl. models with real data, so every model's
+    # rollout starts from the same neutral scaler-mean fallback) to remove an
+    # apples-to-oranges seeding asymmetry -- real-data models like IMAGE 3.0/WITCH
+    # 5.0 were otherwise getting a real prev_Primary Energy|Coal anchor for IDN
+    # that data-less models like REMIND never get. That was reverted: verified
+    # empirically that cold-starting kills the model's scenario differentiation
+    # entirely (predicted output became exactly identical across 20 different C3
+    # scenarios for the same model, despite genuinely varying Price|Carbon input --
+    # confirmed by direct forward-pass tests, not just this script's plots), whereas
+    # keeping real target values where available restores real, non-zero
+    # scenario-to-scenario variation (e.g. std=11 at 2045 vs 0.0 cold-started).
+    # A real base-year/recent-history anchor is legitimate information a real
+    # forecast would have -- not a leak -- so real data is kept here. The
+    # remaining asymmetry (some models have real regional data, some don't) is an
+    # honest difference in what's knowable per model, not a bug to paper over.
+    synthetic = add_lag_features(synthetic)
+
     # Run inference — dispatch by model type
-    results, preds_original = run_inference(model_type, artifacts, synthetic, features, targets)
+    results, preds_original = run_inference(model_type, artifacts, synthetic, features, targets,
+                                             mc_dropout_samples=args.mc_dropout_samples)
+    results["feature_completeness"] = results["Model"].map(completeness_by_model)
 
     # Decode integer-encoded categoricals back to string labels for output/plots
     mf_cats = artifacts.get("model_family_categories")
@@ -981,7 +1167,8 @@ def main():
 
     # Combined trajectory plot
     traj_path = os.path.join(output_dir, "trajectories.png")
-    plot_inference_trajectories(results, ground_truth, targets, traj_path, title=title)
+    plot_inference_trajectories(results, ground_truth, targets, traj_path, title=title,
+                                 completeness_by_model=completeness_by_model)
 
     logger.info("Done. All outputs in: %s", output_dir)
 

@@ -25,6 +25,13 @@ def _default_best_params_from_config() -> dict:
         "target_offset": default_config.target_offset,
         "embedding_dim": default_config.embedding_dim,
         "use_grud_missingness": default_config.use_grud_missingness,
+        "use_scheduled_sampling": default_config.use_scheduled_sampling,
+        "scheduled_sampling_max_prob": default_config.scheduled_sampling_max_prob,
+        "scheduled_sampling_ramp_epochs": default_config.scheduled_sampling_ramp_epochs,
+        "smoothness_weight": default_config.smoothness_weight,
+        "smoothness_rollout_steps": default_config.smoothness_rollout_steps,
+        "spectral_weight": default_config.spectral_weight,
+        "extension_supervised_weight": default_config.extension_supervised_weight,
     }
 
 

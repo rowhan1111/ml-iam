@@ -131,22 +131,30 @@ class LSTMTrainerConfig:
     # forecasting one real driver feature's own value ONE STEP BEYOND the
     # input window (never the window's own last-timestep value -- that's
     # already a direct input feature, so predicting it back would be
-    # circular/trivial and add no signal). Chosen via SHAP: "Price|Carbon"
-    # is the #1 driver by mean|SHAP| for every one of the 9 primary targets
-    # (0.06-0.27, 2-4x the next-ranked feature -- see lstm_26's SHAP output),
-    # so forcing the shared representation to also stay predictive of where
-    # it's headed is a plausible regularizer. Extensible: add more feature
-    # names to shap_aux_head_features (e.g. the next recurring drivers,
-    # "OM Cost|Fixed|Electricity|Coal|w/o CCS" or
-    # "Capital Cost|Electricity|Solar|PV") without further code changes --
-    # each gets its own output unit on the same aux head, sharing
-    # shap_aux_loss_weight. Off by default; when off, forward()'s aux path
-    # is never exercised (no behavior change). The aux head/loss is always
-    # dropped at inference -- predict_lstm, the saved checkpoint's usable
-    # output, and every reported evaluation metric are unaffected regardless
-    # of this setting.
+    # circular/trivial and add no signal). Extensible: add more feature names
+    # to shap_aux_head_features without further code changes -- each gets its
+    # own output unit on the same aux head, sharing shap_aux_loss_weight.
+    # Off by default; when off, forward()'s aux path is never exercised (no
+    # behavior change). Always dropped at inference -- predict_lstm, the
+    # saved checkpoint's usable output, and every reported evaluation metric
+    # are unaffected regardless of this setting.
+    #
+    # lstm_27 (2026-08-23) tried "Price|Carbon" -- the #1 SHAP driver by a
+    # wide margin for every one of the 9 targets (0.06-0.27 mean|SHAP|,
+    # 2-4x the next-ranked feature) -- and it was a net regression vs lstm_26
+    # (R2 0.9577->0.9554, MAE 1383.50->1431.91), broadly across 7/9 targets.
+    # Root cause: Price|Carbon is easy to forecast (naive one-step persistence
+    # already gets R2=0.93 on it -- smooth, largely scenario-prescribed), so
+    # the aux task converged fast and added interference without leftover
+    # signal to regularize with. "Capital Cost|Electricity|Solar|PV" is a
+    # better-justified retry: still a top-3-5 SHAP driver for nearly every
+    # target, but genuinely hard to forecast (persistence R2=0.38, vs 0.93
+    # for Price|Carbon) -- i.e. real signal actually left for an aux head to
+    # learn. If this also doesn't help, treat the whole mechanism as
+    # not-worth-it for this dataset rather than continuing to try more
+    # features -- see lstm_28.
     use_shap_aux_heads: bool = False
-    shap_aux_head_features: List[str] = field(default_factory=lambda: ["Price|Carbon"])
+    shap_aux_head_features: List[str] = field(default_factory=lambda: ["Capital Cost|Electricity|Solar|PV"])
     shap_aux_loss_weight: float = 0.2
 
     # Early stopping

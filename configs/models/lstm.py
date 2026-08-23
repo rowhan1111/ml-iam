@@ -86,6 +86,16 @@ class LSTMTrainerConfig:
     target_offset: int = 0  # Set 1 for warm start: reserves encoder context for future predictions (set 0 for cold start)
     mask_value: float = -1.0
 
+    # 2026-08-23: opt-in re-implementation of GRU-D (Che et al. 2018) missingness
+    # gating on top of the current (post-lag-removal) simplified architecture --
+    # decoupled from the old lag-feature/scheduled-sampling mechanism that was
+    # removed wholesale by upstream's bb80334, which was never itself tested in
+    # isolation. Off by default (no behavior change to the merged baseline);
+    # forces the model onto a step-by-step LSTM loop (input decay toward last
+    # observed value + hidden-state decay, both scaled by time-since-observed)
+    # only when True. See LSTMDataset/LSTMModel in src/trainers/lstm_trainer.py.
+    use_grud_missingness: bool = False
+
     # Early stopping
     monitor: str = "val_loss"
     mode: str = "min"

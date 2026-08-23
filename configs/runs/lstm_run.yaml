@@ -9,10 +9,7 @@ dataset: pipeline-min10100-comp0.4-out=9vars-exclude-year-apply-base-year-interp
 cuda_visible_devices:
   default: "0"
 
-# LSTM-specific: whether to require full lag history
-lag_required: true
-
 # Skip hyperparameter search (use configs/models/lstm.py defaults) to keep this first run quick.
 phases: [preprocess, train, test, plot]
 
-note: "First LSTM run on 2026-07-14 dataset, default hyperparameters, no search."
+note: "Post-merge LSTM run: train/val-split-reuse for final training (172a562) + IMPUTE_IRREGULAR_INTERVALS (63ef699), default hyperparameters, no search."

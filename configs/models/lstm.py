@@ -139,20 +139,23 @@ class LSTMTrainerConfig:
     # saved checkpoint's usable output, and every reported evaluation metric
     # are unaffected regardless of this setting.
     #
-    # lstm_27 (2026-08-23) tried "Price|Carbon" -- the #1 SHAP driver by a
-    # wide margin for every one of the 9 targets (0.06-0.27 mean|SHAP|,
-    # 2-4x the next-ranked feature) -- and it was a net regression vs lstm_26
-    # (R2 0.9577->0.9554, MAE 1383.50->1431.91), broadly across 7/9 targets.
-    # Root cause: Price|Carbon is easy to forecast (naive one-step persistence
-    # already gets R2=0.93 on it -- smooth, largely scenario-prescribed), so
-    # the aux task converged fast and added interference without leftover
-    # signal to regularize with. "Capital Cost|Electricity|Solar|PV" is a
-    # better-justified retry: still a top-3-5 SHAP driver for nearly every
-    # target, but genuinely hard to forecast (persistence R2=0.38, vs 0.93
-    # for Price|Carbon) -- i.e. real signal actually left for an aux head to
-    # learn. If this also doesn't help, treat the whole mechanism as
-    # not-worth-it for this dataset rather than continuing to try more
-    # features -- see lstm_28.
+    # SHELVED (2026-08-23): tried twice, negative both times. lstm_27 used
+    # "Price|Carbon" (the #1 SHAP driver by a wide margin for every one of the
+    # 9 targets) -> regressed vs lstm_26 (R2 0.9577->0.9554, MAE
+    # 1383.50->1431.91), broadly across 7/9 targets. Diagnosed cause:
+    # Price|Carbon is easy to forecast (naive one-step persistence already
+    # gets R2=0.93 on it -- smooth, largely scenario-prescribed), so the aux
+    # task converged fast and added interference without leftover signal to
+    # regularize with. lstm_28 retried with "Capital Cost|Electricity|Solar|PV"
+    # instead -- still a top-3-5 SHAP driver for nearly every target, but
+    # genuinely hard to forecast (persistence R2=0.38) -- and it *also*
+    # regressed (R2 0.9558/0.9627, MAE 1457.88, RMSE 4627.04 -- worse than
+    # both lstm_26 and even lstm_27 on MAE/RMSE/pooled-R2). Two different
+    # drivers, same negative outcome: the mechanism itself doesn't help on
+    # this dataset/architecture, not just the choice of driver. Left in place
+    # as a documented, working, off-by-default toggle rather than deleted --
+    # not recommended to re-enable without a new hypothesis for why it would
+    # help this time.
     use_shap_aux_heads: bool = False
     shap_aux_head_features: List[str] = field(default_factory=lambda: ["Capital Cost|Electricity|Solar|PV"])
     shap_aux_loss_weight: float = 0.2

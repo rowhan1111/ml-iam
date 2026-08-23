@@ -1,0 +1,27 @@
+# TFT run config, mirroring lstm_run.yaml -- current (post-merge) dataset,
+# no hyperparameter search (use configs/models/tft.py defaults), single GPU.
+# Usage: python scripts/train_from_config.py --run configs/runs/tft_run.yaml
+
+model: tft
+
+dataset: pipeline-min10100-comp0.4-out=9vars-exclude-year-apply-base-year-interp-targets-scale-impute-2026-07-14
+
+# Only GPU 0 exists on this machine
+cuda_visible_devices:
+  default: "0"
+
+# Skip hyperparameter search to keep this first post-merge run quick, matching
+# how the LSTM baseline (lstm_19) was run.
+phases: [preprocess, train, test, plot]
+
+# 2026-08-19: switched from the "encoder_floored" default (per-sample
+# EncoderNormalizer, refit at every __getitem__ call -- ~270k times/epoch at
+# our current data scale) to "global" (single mu/sigma per target, fit once).
+# The first run under "encoder_floored" showed the main training process's
+# RSS growing unboundedly (9.3GB -> 11.5GB+ and climbing) even after cutting
+# DataLoader workers, consistent with the well-known per-sample-refit memory
+# growth pattern in pytorch-forecasting at this row count -- and matches why
+# upstream's own tft_example.yaml already overrides this same default.
+target_normalizer_mode: global
+
+note: "First TFT run on the post-lag-removal-merge codebase, default hyperparameters, no search."

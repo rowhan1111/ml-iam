@@ -226,22 +226,16 @@ def get_lstm_shap_values(run_id, X_test: pd.DataFrame, sequence_length=1):
             batch_size = x.shape[0]
             device = x.device
             mask = _torch.ones(batch_size, self.seq_len, dtype=_torch.float32, device=device)
-            # Use the fixed categorical indices, sized to match whatever batch_size
-            # SHAP's internal DeepExplainer machinery requests this call. .expand()
-            # only works when fixed_cat has exactly 1 row; when it has some other
-            # count that's still short of batch_size (e.g. sequence_length>1 shrinks
-            # background/test row counts by (seq_len-1) via the sliding window in
-            # create_sequences, so SHAP's internally-batched size can land strictly
-            # between 1 and len(fixed_cat), which .expand() can't broadcast), tile
-            # cyclically instead.
-            n_avail = self.fixed_cat.shape[0]
-            if n_avail >= batch_size:
+            # Use the fixed categorical indices (broadcast if needed)
+            if self.fixed_cat.shape[0] >= batch_size:
                 cat = self.fixed_cat[:batch_size]
             else:
-                reps = -(-batch_size // n_avail)  # ceil division
-                cat = self.fixed_cat.repeat(reps, 1, 1)[:batch_size]
+                # SHAP may pass batches larger than the dataset (background + test);
+                # repeat rows to fill the batch since cat indices are the same per sample.
+                repeats = (batch_size + self.fixed_cat.shape[0] - 1) // self.fixed_cat.shape[0]
+                cat = self.fixed_cat.repeat(repeats, 1, 1)[:batch_size]
             cat = cat.to(device)
-            return self.lstm_model(x, mask=mask, teacher_forcing=False, cat_indices=cat)
+            return self.lstm_model(x, mask=mask, cat_indices=cat)
     wrapper = LSTMWrapperForSHAP(model, sequence_length, background_cat)
     wrapper.eval()
     device = next(model.parameters()).device

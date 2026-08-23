@@ -102,6 +102,7 @@ class LSTMDataset(Dataset):
         fit_scalers: bool = True,
         categorical_features: Optional[List[str]] = None,
         use_grud_missingness: bool = False,
+        region_scale_loss_weights: Optional[Dict[str, float]] = None,
     ):
         from configs.data import INDEX_COLUMNS
         from src.data.preprocess import observed_mask_columns
@@ -114,6 +115,17 @@ class LSTMDataset(Dataset):
         self.group_ids = group_ids if group_ids is not None else INDEX_COLUMNS
         self.categorical_features = categorical_features or []
         self.use_grud_missingness = use_grud_missingness
+
+        # Region-scale-aware loss weighting (opt-in, see LSTMTrainerConfig.
+        # use_region_scale_loss_weighting): per-row weight looked up by that
+        # row's Region_Scale, defaulting to 1.0 for any value not in the map
+        # or when the column/weights aren't available at all.
+        if region_scale_loss_weights and "Region_Scale" in data.columns:
+            self._loss_weight = data["Region_Scale"].map(
+                lambda s: region_scale_loss_weights.get(s, 1.0)
+            ).to_numpy(dtype=np.float32)
+        else:
+            self._loss_weight = np.ones(len(data), dtype=np.float32)
 
         # Separate continuous features (to be scaled) from categorical (kept as int codes)
         continuous_features = [f for f in features if f not in self.categorical_features]
@@ -242,6 +254,7 @@ class LSTMDataset(Dataset):
         self.grud_masks = []        # GRU-D observed/missing mask per feature
         self.grud_deltas = []       # GRU-D time-since-last-observed per feature
         self.grud_last_obs = []     # GRU-D last true observed value per feature
+        self.loss_weights = []      # region-scale-aware loss weight (opt-in, else all 1.0)
         self.group_info = []
 
         # Group by the group_ids columns
@@ -280,6 +293,7 @@ class LSTMDataset(Dataset):
                 self.grud_masks.append(torch.FloatTensor(self.grud_mask_full[start_pos:start_pos + sequence_length]))
                 self.grud_deltas.append(torch.FloatTensor(self.grud_delta_full[start_pos:start_pos + sequence_length]))
                 self.grud_last_obs.append(torch.FloatTensor(self.grud_last_obs_full[start_pos:start_pos + sequence_length]))
+                self.loss_weights.append(torch.tensor(self._loss_weight[target_pos], dtype=torch.float32))
                 self.group_info.append(group_name)
 
         self.X_sequences = torch.stack(self.X_sequences)
@@ -290,6 +304,7 @@ class LSTMDataset(Dataset):
         self.grud_masks = torch.stack(self.grud_masks)
         self.grud_deltas = torch.stack(self.grud_deltas)
         self.grud_last_obs = torch.stack(self.grud_last_obs)
+        self.loss_weights = torch.stack(self.loss_weights)
 
     def __len__(self):
         return len(self.X_sequences)
@@ -304,6 +319,7 @@ class LSTMDataset(Dataset):
             'grud_mask': self.grud_masks[idx],
             'grud_delta': self.grud_deltas[idx],
             'grud_last_obs': self.grud_last_obs[idx],
+            'loss_weight': self.loss_weights[idx],
             'group': self.group_info[idx]
         }
 
@@ -536,10 +552,19 @@ class LSTMModel(LightningModule):
         return predictions[-1]
 
     @staticmethod
-    def _masked_mse(y_hat, y, target_obs):
-        """MSE masked to originally-observed target elements only."""
+    def _masked_mse(y_hat, y, target_obs, sample_weight=None):
+        """MSE masked to originally-observed target elements only.
+
+        sample_weight: optional [batch] per-row weight (e.g. region-scale-aware
+        loss weighting, see LSTMTrainerConfig.use_region_scale_loss_weighting).
+        Defaults to all-1.0 from LSTMDataset when the feature is off, so this
+        is a no-op unless the toggle is enabled.
+        """
         sq_err = (y_hat - y) ** 2
-        return (sq_err * target_obs).sum() / target_obs.sum().clamp(min=1)
+        weighted_obs = target_obs
+        if sample_weight is not None:
+            weighted_obs = target_obs * sample_weight.unsqueeze(-1)
+        return (sq_err * weighted_obs).sum() / weighted_obs.sum().clamp(min=1)
 
     def training_step(self, batch, batch_idx):
         x, y, mask = batch['x'], batch['y'], batch['mask']
@@ -549,7 +574,7 @@ class LSTMModel(LightningModule):
         y_hat = self(x, mask, cat_indices=cat, grud_mask=batch.get('grud_mask'),
                      grud_delta=batch.get('grud_delta'), grud_last_obs=batch.get('grud_last_obs'))
         if target_obs is not None:
-            loss = self._masked_mse(y_hat, y, target_obs)
+            loss = self._masked_mse(y_hat, y, target_obs, sample_weight=batch.get('loss_weight'))
         else:
             loss = F.mse_loss(y_hat, y)
         self.log('train_loss', loss, prog_bar=True, sync_dist=True)
@@ -563,7 +588,7 @@ class LSTMModel(LightningModule):
         y_hat = self(x, mask, cat_indices=cat, grud_mask=batch.get('grud_mask'),
                      grud_delta=batch.get('grud_delta'), grud_last_obs=batch.get('grud_last_obs'))
         if target_obs is not None:
-            loss = self._masked_mse(y_hat, y, target_obs)
+            loss = self._masked_mse(y_hat, y, target_obs, sample_weight=batch.get('loss_weight'))
         else:
             loss = F.mse_loss(y_hat, y)
         self.log('val_loss', loss, prog_bar=True, sync_dist=True)
@@ -643,6 +668,7 @@ def create_lstm_datasets(
     mask_value: float = -1.0,
     categorical_features: Optional[List[str]] = None,
     use_grud_missingness: bool = False,
+    region_scale_loss_weights: Optional[Dict[str, float]] = None,
 ) -> Tuple[LSTMDataset, LSTMDataset]:
     """Create LSTM datasets for training and validation with proper group handling."""
     categorical_features = categorical_features or []
@@ -672,6 +698,7 @@ def create_lstm_datasets(
         fit_scalers=True,
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
+        region_scale_loss_weights=region_scale_loss_weights,
     )
 
     val_dataset = LSTMDataset(
@@ -684,6 +711,7 @@ def create_lstm_datasets(
         fit_scalers=False,
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
+        region_scale_loss_weights=region_scale_loss_weights,
     )
 
     return train_dataset, val_dataset, encoded_features
@@ -1246,9 +1274,14 @@ def train_final_lstm(
 
     sequence_length = int(best_params.get("sequence_length", LSTMTrainerConfig().sequence_length))
     target_offset = int(best_params.get("target_offset", LSTMTrainerConfig().target_offset))
-    # GRU-D isn't part of the hyperparameter search space -- read it straight
-    # from the config default (opt-in, off unless set in configs/models/lstm.py).
+    # GRU-D and region-scale loss weighting aren't part of the hyperparameter
+    # search space -- read them straight from the config defaults (opt-in,
+    # off unless set in configs/models/lstm.py).
     use_grud_missingness = LSTMTrainerConfig().use_grud_missingness
+    _default_cfg = LSTMTrainerConfig()
+    region_scale_loss_weights = (
+        _default_cfg.region_scale_loss_weights if _default_cfg.use_region_scale_loss_weighting else None
+    )
 
     # Use the same train/val split as the search phase: scalers fit on train_data
     train_dataset, val_dataset, encoded_features = create_lstm_datasets(
@@ -1257,6 +1290,7 @@ def train_final_lstm(
         target_offset=target_offset,
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
+        region_scale_loss_weights=region_scale_loss_weights,
     )
     non_numeric_cols = _infer_non_numeric_feature_columns(train_data, [f for f in features if f not in categorical_features])
     grud_feature_indices = [encoded_features.index(name) for name in train_dataset.grud_feature_names]
@@ -1341,6 +1375,7 @@ def train_final_lstm(
         session_state["lstm_sequence_length"] = sequence_length
         session_state["lstm_target_offset"] = target_offset
         session_state["lstm_use_grud_missingness"] = use_grud_missingness
+        session_state["lstm_use_region_scale_loss_weighting"] = _default_cfg.use_region_scale_loss_weighting
 
 
 def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:

@@ -99,6 +99,30 @@ class LSTMTrainerConfig:
     # only when True. See LSTMDataset/LSTMModel in src/trainers/lstm_trainer.py.
     use_grud_missingness: bool = False
 
+    # 2026-08-23: opt-in region-scale-aware loss weighting. Diagnostic on
+    # lstm_25 found "World"-aggregate rows are only 3.8% of training data
+    # (vs 31-35% for ISO3/R10) and the worst-performing scale for every
+    # target (R2 as low as 0.79, vs 0.93-0.98 for ISO3/R5/R6/R10) -- the
+    # model is effectively undertrained on the rarest, largest-magnitude
+    # aggregation level. Off by default (no behavior change). When True,
+    # each row's masked-MSE contribution is multiplied by
+    # REGION_SCALE_LOSS_WEIGHTS[row's Region_Scale] before averaging --
+    # only affects training/val loss (optimization + early stopping), never
+    # the final evaluation metrics (those stay unweighted for comparability
+    # across runs). See LSTMDataset/LSTMModel in src/trainers/lstm_trainer.py.
+    use_region_scale_loss_weighting: bool = False
+    # Weights are sqrt-inverse-frequency against training row share (R10 as
+    # the majority-share reference): sqrt(share_R10 / share_scale). Gentler
+    # than plain inverse-frequency to avoid a handful of World rows
+    # dominating gradients / going unstable.
+    region_scale_loss_weights: Dict[str, float] = field(default_factory=lambda: {
+        "ISO3": 1.06,
+        "R10": 1.00,
+        "R5": 1.33,
+        "R6": 1.85,
+        "World": 3.04,
+    })
+
     # Early stopping
     monitor: str = "val_loss"
     mode: str = "min"

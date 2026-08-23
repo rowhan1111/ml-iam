@@ -175,7 +175,8 @@ def train_lstm(store):
         for key in ("lstm_features", "lstm_raw_features", "lstm_non_numeric_features",
                     "lstm_categorical_features", "lstm_num_model_families", "lstm_num_regions",
                     "lstm_sequence_length", "lstm_target_offset", "lstm_use_grud_missingness",
-                    "lstm_use_region_scale_loss_weighting"):
+                    "lstm_use_region_scale_loss_weighting",
+                    "lstm_use_shap_aux_heads", "lstm_shap_aux_head_features"):
             if key in session_state:
                 train_meta[key] = session_state[key]
         # Save category vocab so inference encodes consistently
@@ -213,7 +214,8 @@ def _build_predict_state(store, splits):
         for key in ("lstm_features", "lstm_raw_features", "lstm_non_numeric_features",
                     "lstm_categorical_features", "lstm_num_model_families", "lstm_num_regions",
                     "lstm_sequence_length", "lstm_target_offset", "lstm_use_grud_missingness",
-                    "lstm_use_region_scale_loss_weighting"):
+                    "lstm_use_region_scale_loss_weighting",
+                    "lstm_use_shap_aux_heads", "lstm_shap_aux_head_features"):
             if key in meta:
                 session_state[key] = meta[key]
         if "lstm_config" in meta:

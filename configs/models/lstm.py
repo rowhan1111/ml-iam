@@ -126,6 +126,29 @@ class LSTMTrainerConfig:
         "World": 3.04,
     })
 
+    # SHAP-guided auxiliary forecasting heads: extra small linear heads off
+    # the same final LSTM hidden representation as the primary targets, each
+    # forecasting one real driver feature's own value ONE STEP BEYOND the
+    # input window (never the window's own last-timestep value -- that's
+    # already a direct input feature, so predicting it back would be
+    # circular/trivial and add no signal). Chosen via SHAP: "Price|Carbon"
+    # is the #1 driver by mean|SHAP| for every one of the 9 primary targets
+    # (0.06-0.27, 2-4x the next-ranked feature -- see lstm_26's SHAP output),
+    # so forcing the shared representation to also stay predictive of where
+    # it's headed is a plausible regularizer. Extensible: add more feature
+    # names to shap_aux_head_features (e.g. the next recurring drivers,
+    # "OM Cost|Fixed|Electricity|Coal|w/o CCS" or
+    # "Capital Cost|Electricity|Solar|PV") without further code changes --
+    # each gets its own output unit on the same aux head, sharing
+    # shap_aux_loss_weight. Off by default; when off, forward()'s aux path
+    # is never exercised (no behavior change). The aux head/loss is always
+    # dropped at inference -- predict_lstm, the saved checkpoint's usable
+    # output, and every reported evaluation metric are unaffected regardless
+    # of this setting.
+    use_shap_aux_heads: bool = False
+    shap_aux_head_features: List[str] = field(default_factory=lambda: ["Price|Carbon"])
+    shap_aux_loss_weight: float = 0.2
+
     # Early stopping
     monitor: str = "val_loss"
     mode: str = "min"

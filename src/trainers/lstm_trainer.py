@@ -103,6 +103,7 @@ class LSTMDataset(Dataset):
         categorical_features: Optional[List[str]] = None,
         use_grud_missingness: bool = False,
         region_scale_loss_weights: Optional[Dict[str, float]] = None,
+        aux_head_features: Optional[List[str]] = None,
     ):
         from configs.data import INDEX_COLUMNS
         from src.data.preprocess import observed_mask_columns
@@ -115,6 +116,7 @@ class LSTMDataset(Dataset):
         self.group_ids = group_ids if group_ids is not None else INDEX_COLUMNS
         self.categorical_features = categorical_features or []
         self.use_grud_missingness = use_grud_missingness
+        self.aux_head_features = aux_head_features or []
 
         # Region-scale-aware loss weighting (opt-in, see LSTMTrainerConfig.
         # use_region_scale_loss_weighting): per-row weight looked up by that
@@ -129,6 +131,24 @@ class LSTMDataset(Dataset):
 
         # Separate continuous features (to be scaled) from categorical (kept as int codes)
         continuous_features = [f for f in features if f not in self.categorical_features]
+
+        # SHAP-guided auxiliary head targets (opt-in, see LSTMTrainerConfig.
+        # use_shap_aux_heads): positions of the requested driver features
+        # within continuous_features, so their (already-scaled) values can be
+        # read directly out of X_cont_scaled later -- same scale as the
+        # model's own inputs, no separate scaler needed. Any name not found
+        # among continuous_features is skipped with a warning rather than
+        # erroring, since aux features are a config-time convenience list.
+        self._aux_col_positions: List[int] = []
+        self.aux_feature_names: List[str] = []
+        for name in self.aux_head_features:
+            if name in continuous_features:
+                self._aux_col_positions.append(continuous_features.index(name))
+                self.aux_feature_names.append(name)
+            else:
+                logging.warning(
+                    "SHAP aux head feature '%s' not found among continuous features; skipping.", name
+                )
 
         # Extract observed-target mask (per element)
         obs_cols = observed_mask_columns(targets)
@@ -255,7 +275,11 @@ class LSTMDataset(Dataset):
         self.grud_deltas = []       # GRU-D time-since-last-observed per feature
         self.grud_last_obs = []     # GRU-D last true observed value per feature
         self.loss_weights = []      # region-scale-aware loss weight (opt-in, else all 1.0)
+        self.aux_targets = []       # SHAP-guided aux head targets: driver value ONE STEP BEYOND the window
+        self.aux_obs = []           # whether that beyond-window row exists in this group (0/1)
         self.group_info = []
+
+        n_aux = len(self._aux_col_positions)
 
         # Group by the group_ids columns
         for group_name, group_data in data.groupby(self.group_ids):
@@ -285,6 +309,20 @@ class LSTMDataset(Dataset):
                 mask_data = X_cont_filled.iloc[start_pos:start_pos + sequence_length]
                 mask = (mask_data != mask_value).all(axis=1) if len(continuous_features) > 0 else pd.Series(True, index=mask_data.index)
 
+                # SHAP-guided aux targets: the driver's value ONE ROW PAST the
+                # primary target -- never the window's own last-timestep value,
+                # which is already a direct input and would make this circular.
+                # Zero-filled + aux_obs=0 when that row falls outside the group
+                # (e.g. this window ends at the group's last observation).
+                aux_idx = i + sequence_length + target_offset
+                if n_aux > 0 and aux_idx < group_size:
+                    aux_pos = data.index.get_loc(group_indices[aux_idx])
+                    aux_vec = self.X_cont_scaled[aux_pos, self._aux_col_positions]
+                    aux_valid = 1.0
+                else:
+                    aux_vec = np.zeros(n_aux, dtype=np.float32)
+                    aux_valid = 0.0
+
                 self.X_sequences.append(torch.FloatTensor(x_seq))
                 self.cat_sequences.append(torch.LongTensor(cat_seq))
                 self.y_sequences.append(torch.FloatTensor(y_seq))
@@ -294,6 +332,8 @@ class LSTMDataset(Dataset):
                 self.grud_deltas.append(torch.FloatTensor(self.grud_delta_full[start_pos:start_pos + sequence_length]))
                 self.grud_last_obs.append(torch.FloatTensor(self.grud_last_obs_full[start_pos:start_pos + sequence_length]))
                 self.loss_weights.append(torch.tensor(self._loss_weight[target_pos], dtype=torch.float32))
+                self.aux_targets.append(torch.FloatTensor(aux_vec))
+                self.aux_obs.append(torch.tensor(aux_valid, dtype=torch.float32))
                 self.group_info.append(group_name)
 
         self.X_sequences = torch.stack(self.X_sequences)
@@ -305,6 +345,8 @@ class LSTMDataset(Dataset):
         self.grud_deltas = torch.stack(self.grud_deltas)
         self.grud_last_obs = torch.stack(self.grud_last_obs)
         self.loss_weights = torch.stack(self.loss_weights)
+        self.aux_targets = torch.stack(self.aux_targets)
+        self.aux_obs = torch.stack(self.aux_obs)
 
     def __len__(self):
         return len(self.X_sequences)
@@ -320,6 +362,8 @@ class LSTMDataset(Dataset):
             'grud_delta': self.grud_deltas[idx],
             'grud_last_obs': self.grud_last_obs[idx],
             'loss_weight': self.loss_weights[idx],
+            'aux_target': self.aux_targets[idx],
+            'aux_obs': self.aux_obs[idx],
             'group': self.group_info[idx]
         }
 
@@ -349,6 +393,8 @@ class LSTMModel(LightningModule):
         embedding_dim: int = 8,
         use_grud_missingness: bool = False,
         grud_feature_indices: Optional[List[int]] = None,
+        n_aux_heads: int = 0,
+        aux_loss_weight: float = 0.0,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -395,6 +441,17 @@ class LSTMModel(LightningModule):
             nn.Dropout(dense_dropout),
             nn.Linear(dense_hidden_size, output_size)
         )
+
+        # SHAP-guided auxiliary forecasting head(s) (opt-in, see
+        # LSTMTrainerConfig.use_shap_aux_heads): a single small linear layer
+        # off the same final LSTM representation used for the primary dense
+        # head, forecasting each configured driver feature's own value one
+        # step beyond the input window. No hidden layer of its own -- kept
+        # deliberately small/cheap since it's a regularizer, not a task we
+        # care about the accuracy of for its own sake.
+        self.n_aux_heads = n_aux_heads
+        self.aux_loss_weight = aux_loss_weight
+        self.aux_head = nn.Linear(lstm_output_size, n_aux_heads) if n_aux_heads > 0 else None
 
         self.optimizer_name = optimizer
         self.weight_decay = weight_decay
@@ -455,7 +512,8 @@ class LSTMModel(LightningModule):
         return torch.cat(parts, dim=-1)
 
     def forward(self, exogenous_seq, mask=None, cat_indices=None,
-                grud_mask=None, grud_delta=None, grud_last_obs=None, **_kwargs):
+                grud_mask=None, grud_delta=None, grud_last_obs=None,
+                return_aux=False, **_kwargs):
         """LSTM forward pass.
 
         Uses a fast single batched LSTM call by default. When
@@ -472,6 +530,12 @@ class LSTMModel(LightningModule):
             cat_indices: Categorical indices [batch_size, seq_len, num_cat_features]
             grud_mask/grud_delta/grud_last_obs: [batch_size, seq_len, grud_feature_dim],
                 only used when self.use_grud_missingness.
+            return_aux: If True and self.aux_head is set, also run the
+                SHAP-guided auxiliary head off the same final representation
+                used for the primary prediction, returning
+                (primary_pred, aux_pred) instead of just primary_pred. Every
+                existing caller (predict_step, test_step, SHAP wrapper) uses
+                the default False and is unaffected.
         """
         batch_size, seq_len, _ = exogenous_seq.size()
 
@@ -485,6 +549,12 @@ class LSTMModel(LightningModule):
             and grud_mask is not None and grud_delta is not None and grud_last_obs is not None
             and grud_mask.shape[-1] > 0
         )
+
+        def _maybe_with_aux(primary, final_repr):
+            if not return_aux:
+                return primary
+            aux_pred = self.aux_head(final_repr) if self.aux_head is not None else None
+            return primary, aux_pred
 
         if not use_grud:
             x = exogenous_seq
@@ -503,13 +573,15 @@ class LSTMModel(LightningModule):
             if getattr(self, "target_offset", 0) and self.target_offset > 0:
                 v_t = x[:, -1, :].unsqueeze(1)
                 lstm_out2, _ = self.lstm(v_t, (hidden, cell))
-                return self.dense(lstm_out2[:, 0, :])
-            return self.dense(last_output)
+                final_repr = lstm_out2[:, 0, :]
+                return _maybe_with_aux(self.dense(final_repr), final_repr)
+            return _maybe_with_aux(self.dense(last_output), last_output)
 
         # --- Step-by-step path: needed for GRU-D's per-timestep input/hidden decay. ---
         hidden = None
         cell = None
         predictions = []
+        final_repr = None
         for t in range(seq_len):
             u_t = exogenous_seq[:, t, :].clone()  # clone so we can modify
 
@@ -535,9 +607,12 @@ class LSTMModel(LightningModule):
                 current_pred = predictions[-1] if predictions else torch.zeros(
                     batch_size, self.output_size, device=u_t.device, dtype=u_t.dtype
                 )
+                # final_repr stays whatever it was (or None on the very first
+                # step) -- this step contributed no new representation.
             else:
                 lstm_out, (hidden, cell) = self.lstm(v_t, (hidden, cell) if hidden is not None else None)
-                current_pred = self.dense(lstm_out[:, 0, :])
+                final_repr = lstm_out[:, 0, :]
+                current_pred = self.dense(final_repr)
 
             predictions.append(current_pred)
 
@@ -548,8 +623,9 @@ class LSTMModel(LightningModule):
             u_forecast = exogenous_seq[:, -1, :].clone()
             v_t = u_forecast.unsqueeze(1)
             lstm_out2, _ = self.lstm(v_t, (hidden, cell) if hidden is not None else None)
-            return self.dense(lstm_out2[:, 0, :])
-        return predictions[-1]
+            final_repr = lstm_out2[:, 0, :]
+            return _maybe_with_aux(self.dense(final_repr), final_repr)
+        return _maybe_with_aux(predictions[-1], final_repr)
 
     @staticmethod
     def _masked_mse(y_hat, y, target_obs, sample_weight=None):
@@ -566,33 +642,52 @@ class LSTMModel(LightningModule):
             weighted_obs = target_obs * sample_weight.unsqueeze(-1)
         return (sq_err * weighted_obs).sum() / weighted_obs.sum().clamp(min=1)
 
-    def training_step(self, batch, batch_idx):
+    def _step_with_optional_aux(self, batch, log_name):
+        """Shared primary(+aux) loss computation for training_step/validation_step.
+
+        When self.aux_head is set, also runs the SHAP-guided auxiliary head
+        (see LSTMTrainerConfig.use_shap_aux_heads) and adds its masked MSE
+        (weighted by self.aux_loss_weight) to the primary loss -- logged
+        together as '{log_name}_loss' (the value early stopping/checkpointing
+        actually optimizes against), with the primary-only component also
+        logged separately as '{log_name}_loss_primary' purely for comparing
+        against runs without aux heads. No effect when aux_head is None
+        (default): identical to the pre-aux-head behavior.
+        """
         x, y, mask = batch['x'], batch['y'], batch['mask']
         cat = batch.get('cat', None)
         target_obs = batch.get('target_obs', None)
+        use_aux = self.aux_head is not None
 
-        y_hat = self(x, mask, cat_indices=cat, grud_mask=batch.get('grud_mask'),
-                     grud_delta=batch.get('grud_delta'), grud_last_obs=batch.get('grud_last_obs'))
+        out = self(x, mask, cat_indices=cat, grud_mask=batch.get('grud_mask'),
+                   grud_delta=batch.get('grud_delta'), grud_last_obs=batch.get('grud_last_obs'),
+                   return_aux=use_aux)
+        y_hat, aux_hat = out if use_aux else (out, None)
+
         if target_obs is not None:
-            loss = self._masked_mse(y_hat, y, target_obs, sample_weight=batch.get('loss_weight'))
+            primary_loss = self._masked_mse(y_hat, y, target_obs, sample_weight=batch.get('loss_weight'))
         else:
-            loss = F.mse_loss(y_hat, y)
-        self.log('train_loss', loss, prog_bar=True, sync_dist=True)
+            primary_loss = F.mse_loss(y_hat, y)
+
+        loss = primary_loss
+        if use_aux and aux_hat is not None:
+            aux_target = batch.get('aux_target')
+            aux_obs = batch.get('aux_obs')
+            if aux_target is not None and aux_obs is not None:
+                aux_mask = aux_obs.unsqueeze(-1).expand_as(aux_hat)
+                aux_loss = ((aux_hat - aux_target) ** 2 * aux_mask).sum() / aux_mask.sum().clamp(min=1)
+                loss = primary_loss + self.aux_loss_weight * aux_loss
+                self.log(f'{log_name}_loss_primary', primary_loss, sync_dist=True)
+                self.log(f'{log_name}_loss_aux', aux_loss, sync_dist=True)
+
+        self.log(f'{log_name}_loss', loss, prog_bar=True, sync_dist=True)
         return loss
+
+    def training_step(self, batch, batch_idx):
+        return self._step_with_optional_aux(batch, 'train')
 
     def validation_step(self, batch, batch_idx):
-        x, y, mask = batch['x'], batch['y'], batch['mask']
-        cat = batch.get('cat', None)
-        target_obs = batch.get('target_obs', None)
-
-        y_hat = self(x, mask, cat_indices=cat, grud_mask=batch.get('grud_mask'),
-                     grud_delta=batch.get('grud_delta'), grud_last_obs=batch.get('grud_last_obs'))
-        if target_obs is not None:
-            loss = self._masked_mse(y_hat, y, target_obs, sample_weight=batch.get('loss_weight'))
-        else:
-            loss = F.mse_loss(y_hat, y)
-        self.log('val_loss', loss, prog_bar=True, sync_dist=True)
-        return loss
+        return self._step_with_optional_aux(batch, 'val')
 
     def test_step(self, batch, batch_idx):
         x, y, mask = batch['x'], batch['y'], batch['mask']
@@ -669,6 +764,7 @@ def create_lstm_datasets(
     categorical_features: Optional[List[str]] = None,
     use_grud_missingness: bool = False,
     region_scale_loss_weights: Optional[Dict[str, float]] = None,
+    aux_head_features: Optional[List[str]] = None,
 ) -> Tuple[LSTMDataset, LSTMDataset]:
     """Create LSTM datasets for training and validation with proper group handling."""
     categorical_features = categorical_features or []
@@ -699,6 +795,7 @@ def create_lstm_datasets(
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
         region_scale_loss_weights=region_scale_loss_weights,
+        aux_head_features=aux_head_features,
     )
 
     val_dataset = LSTMDataset(
@@ -712,6 +809,7 @@ def create_lstm_datasets(
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
         region_scale_loss_weights=region_scale_loss_weights,
+        aux_head_features=aux_head_features,
     )
 
     return train_dataset, val_dataset, encoded_features
@@ -751,6 +849,7 @@ def create_lstm_model(
     num_model_families: int = 0,
     num_regions: int = 0,
     grud_feature_indices: Optional[List[int]] = None,
+    n_aux_heads: int = 0,
 ) -> LSTMModel:
     """Create LSTM model with given configuration.
 
@@ -758,6 +857,8 @@ def create_lstm_model(
         features: Continuous (encoded) feature names — categoricals are handled via embeddings.
         grud_feature_indices: Positions within ``features`` of the GRU-D-eligible
             continuous columns (only used when config.use_grud_missingness).
+        n_aux_heads: Number of SHAP-guided auxiliary head outputs (only used
+            when config.use_shap_aux_heads; see LSTMDataset.aux_feature_names).
     """
     # exogenous_size = number of continuous features in the data tensor
     exogenous_size = len(features)
@@ -783,6 +884,8 @@ def create_lstm_model(
         embedding_dim=config.embedding_dim,
         use_grud_missingness=config.use_grud_missingness,
         grud_feature_indices=grud_feature_indices,
+        n_aux_heads=n_aux_heads,
+        aux_loss_weight=config.shap_aux_loss_weight,
     )
 
 
@@ -1282,6 +1385,9 @@ def train_final_lstm(
     region_scale_loss_weights = (
         _default_cfg.region_scale_loss_weights if _default_cfg.use_region_scale_loss_weighting else None
     )
+    aux_head_features = (
+        _default_cfg.shap_aux_head_features if _default_cfg.use_shap_aux_heads else None
+    )
 
     # Use the same train/val split as the search phase: scalers fit on train_data
     train_dataset, val_dataset, encoded_features = create_lstm_datasets(
@@ -1291,6 +1397,7 @@ def train_final_lstm(
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
         region_scale_loss_weights=region_scale_loss_weights,
+        aux_head_features=aux_head_features,
     )
     non_numeric_cols = _infer_non_numeric_feature_columns(train_data, [f for f in features if f not in categorical_features])
     grud_feature_indices = [encoded_features.index(name) for name in train_dataset.grud_feature_names]
@@ -1316,15 +1423,19 @@ def train_final_lstm(
         target_offset=target_offset,
         embedding_dim=embedding_dim,
         use_grud_missingness=use_grud_missingness,
+        use_shap_aux_heads=_default_cfg.use_shap_aux_heads,
+        shap_aux_loss_weight=_default_cfg.shap_aux_loss_weight,
     )
 
     output_size = len(targets)
+    n_aux_heads = len(train_dataset.aux_feature_names)
 
     model = create_lstm_model(
         encoded_features, output_size, config,
         num_model_families=num_model_families,
         num_regions=num_regions,
         grud_feature_indices=grud_feature_indices,
+        n_aux_heads=n_aux_heads,
     )
 
     # Create final trainer with early stopping and CSV logging
@@ -1376,6 +1487,8 @@ def train_final_lstm(
         session_state["lstm_target_offset"] = target_offset
         session_state["lstm_use_grud_missingness"] = use_grud_missingness
         session_state["lstm_use_region_scale_loss_weighting"] = _default_cfg.use_region_scale_loss_weighting
+        session_state["lstm_use_shap_aux_heads"] = _default_cfg.use_shap_aux_heads
+        session_state["lstm_shap_aux_head_features"] = train_dataset.aux_feature_names
 
 
 def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:

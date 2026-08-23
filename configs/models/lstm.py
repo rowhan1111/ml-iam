@@ -160,6 +160,35 @@ class LSTMTrainerConfig:
     shap_aux_head_features: List[str] = field(default_factory=lambda: ["Capital Cost|Electricity|Solar|PV"])
     shap_aux_loss_weight: float = 0.2
 
+    # Per-target loss weighting. Extends the same idea as region-scale
+    # weighting (the one clearly successful reweighting so far) along a
+    # different, still-unaddressed axis: Nuclear (R2=0.909) and Coal
+    # (R2=0.939) remain the two worst-predicted targets under lstm_26 even
+    # after region-scale weighting fixed the World-scale gap -- a genuine
+    # target-difficulty imbalance, not a row-count imbalance. When True,
+    # each target's masked-MSE contribution is multiplied by
+    # TARGET_LOSS_WEIGHTS[that target] before averaging -- only affects
+    # training/val loss (optimization + early stopping), never the final
+    # evaluation metrics. Off by default (no behavior change).
+    use_target_loss_weighting: bool = False
+    # Weights are (1 - R2) / mean(1 - R2) computed from lstm_26's per-target
+    # R2 breakdown -- proportional to each target's *share of total
+    # unexplained variance* relative to the average target, so the hardest
+    # targets (Nuclear, Coal) get upweighted and the easiest (Solar, Oil)
+    # get downweighted, normalized so the average weight stays 1.0 (loss
+    # magnitude roughly unchanged overall).
+    target_loss_weights: Dict[str, float] = field(default_factory=lambda: {
+        "Primary Energy|Coal": 1.43,
+        "Primary Energy|Gas": 1.07,
+        "Primary Energy|Oil": 0.57,
+        "Primary Energy|Solar": 0.45,
+        "Primary Energy|Wind": 0.67,
+        "Primary Energy|Nuclear": 2.14,
+        "Emissions|CO2": 1.01,
+        "Emissions|CH4": 0.81,
+        "Emissions|N2O": 0.86,
+    })
+
     # Early stopping
     monitor: str = "val_loss"
     mode: str = "min"

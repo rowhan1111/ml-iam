@@ -395,6 +395,7 @@ class LSTMModel(LightningModule):
         grud_feature_indices: Optional[List[int]] = None,
         n_aux_heads: int = 0,
         aux_loss_weight: float = 0.0,
+        target_weights: Optional[List[float]] = None,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -452,6 +453,15 @@ class LSTMModel(LightningModule):
         self.n_aux_heads = n_aux_heads
         self.aux_loss_weight = aux_loss_weight
         self.aux_head = nn.Linear(lstm_output_size, n_aux_heads) if n_aux_heads > 0 else None
+
+        # Per-target loss weighting (opt-in, see LSTMTrainerConfig.
+        # use_target_loss_weighting): a fixed [output_size] multiplier
+        # applied per-target in _masked_mse, ordered to match `targets`.
+        # None/all-1.0 (default) is a no-op -- identical to unweighted MSE.
+        if target_weights is not None:
+            self.register_buffer("target_weight_vec", torch.tensor(target_weights, dtype=torch.float32))
+        else:
+            self.register_buffer("target_weight_vec", torch.ones(output_size, dtype=torch.float32))
 
         self.optimizer_name = optimizer
         self.weight_decay = weight_decay
@@ -627,19 +637,23 @@ class LSTMModel(LightningModule):
             return _maybe_with_aux(self.dense(final_repr), final_repr)
         return _maybe_with_aux(predictions[-1], final_repr)
 
-    @staticmethod
-    def _masked_mse(y_hat, y, target_obs, sample_weight=None):
+    def _masked_mse(self, y_hat, y, target_obs, sample_weight=None):
         """MSE masked to originally-observed target elements only.
 
         sample_weight: optional [batch] per-row weight (e.g. region-scale-aware
         loss weighting, see LSTMTrainerConfig.use_region_scale_loss_weighting).
         Defaults to all-1.0 from LSTMDataset when the feature is off, so this
         is a no-op unless the toggle is enabled.
+
+        Always also applies self.target_weight_vec, a fixed [n_targets]
+        per-target multiplier (see LSTMTrainerConfig.use_target_loss_weighting)
+        -- defaults to all-1.0 (registered in __init__), so this is likewise
+        a no-op unless that toggle is enabled.
         """
         sq_err = (y_hat - y) ** 2
-        weighted_obs = target_obs
+        weighted_obs = target_obs * self.target_weight_vec
         if sample_weight is not None:
-            weighted_obs = target_obs * sample_weight.unsqueeze(-1)
+            weighted_obs = weighted_obs * sample_weight.unsqueeze(-1)
         return (sq_err * weighted_obs).sum() / weighted_obs.sum().clamp(min=1)
 
     def _step_with_optional_aux(self, batch, log_name):
@@ -850,6 +864,7 @@ def create_lstm_model(
     num_regions: int = 0,
     grud_feature_indices: Optional[List[int]] = None,
     n_aux_heads: int = 0,
+    target_weights: Optional[List[float]] = None,
 ) -> LSTMModel:
     """Create LSTM model with given configuration.
 
@@ -859,6 +874,8 @@ def create_lstm_model(
             continuous columns (only used when config.use_grud_missingness).
         n_aux_heads: Number of SHAP-guided auxiliary head outputs (only used
             when config.use_shap_aux_heads; see LSTMDataset.aux_feature_names).
+        target_weights: Per-target loss multipliers, ordered to match `targets`
+            (only used when config.use_target_loss_weighting).
     """
     # exogenous_size = number of continuous features in the data tensor
     exogenous_size = len(features)
@@ -886,6 +903,7 @@ def create_lstm_model(
         grud_feature_indices=grud_feature_indices,
         n_aux_heads=n_aux_heads,
         aux_loss_weight=config.shap_aux_loss_weight,
+        target_weights=target_weights,
     )
 
 
@@ -1388,6 +1406,9 @@ def train_final_lstm(
     aux_head_features = (
         _default_cfg.shap_aux_head_features if _default_cfg.use_shap_aux_heads else None
     )
+    target_weights = None
+    if _default_cfg.use_target_loss_weighting:
+        target_weights = [_default_cfg.target_loss_weights.get(t, 1.0) for t in targets]
 
     # Use the same train/val split as the search phase: scalers fit on train_data
     train_dataset, val_dataset, encoded_features = create_lstm_datasets(
@@ -1436,6 +1457,7 @@ def train_final_lstm(
         num_regions=num_regions,
         grud_feature_indices=grud_feature_indices,
         n_aux_heads=n_aux_heads,
+        target_weights=target_weights,
     )
 
     # Create final trainer with early stopping and CSV logging
@@ -1488,6 +1510,7 @@ def train_final_lstm(
         session_state["lstm_use_grud_missingness"] = use_grud_missingness
         session_state["lstm_use_region_scale_loss_weighting"] = _default_cfg.use_region_scale_loss_weighting
         session_state["lstm_use_shap_aux_heads"] = _default_cfg.use_shap_aux_heads
+        session_state["lstm_use_target_loss_weighting"] = _default_cfg.use_target_loss_weighting
         session_state["lstm_shap_aux_head_features"] = train_dataset.aux_feature_names
 
 

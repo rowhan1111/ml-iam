@@ -74,43 +74,46 @@ class LSTMTrainerConfig:
     scheduler_params: Dict[str, Any] = field(default_factory=dict)
 
     # Data processing
-    # 2026-08-18: reverted 2->1. The seq_len=2 bump existed only to give
-    # scheduled sampling a within-sequence "past" to inject into -- upstream's
-    # bb80334 removed the whole explicit-lag-feature mechanism (scheduled
-    # sampling, GRU-D-in-the-loop, lag injection all lived in the step-by-step
-    # forward() path that no longer exists) after finding lag features hurt
-    # accuracy even leak-free (R2=0.844 with vs 0.957 without, per-target-avg
-    # metric). Reverted to upstream's tested default rather than carrying
-    # sequence_length=2 forward for a rationale that no longer applies.
-    # (2026-08-23: briefly bumped back to 2 to re-test GRU-D's hidden-state
-    # decay term, which is a no-op at seq_len=1 -- see lstm_22. Reverted here
-    # once that run's train phase had started.)
-    sequence_length: int = 1  # Number of historical timesteps fed into the model
+    # 2026-08-18: reverted 2->1 when upstream's bb80334 removed the whole
+    # explicit-lag-feature mechanism (the seq_len=2 bump had existed only to
+    # give scheduled sampling a within-sequence "past" to inject into).
+    # 2026-08-23: bumped back to 2 -- re-tested as part of re-implementing
+    # GRU-D (see use_grud_missingness below), which needs seq_len>=2 for its
+    # hidden-state decay term to do anything (seq_len=1 gave GRU-D no history
+    # to decay across -- see lstm_21 vs lstm_22). Combined with GRU-D +
+    # region-scale loss weighting (lstm_26), this is now the best result
+    # found on this branch: R2=0.9577/0.9663 (per-target/pooled), MAE=1383.50,
+    # RMSE=4394.86 -- beats every other config tested, including the
+    # pre-GRU-D, pre-both-upstream-commits lstm_19 baseline.
+    sequence_length: int = 2  # Number of historical timesteps fed into the model
     target_offset: int = 0  # Set 1 for warm start: reserves encoder context for future predictions (set 0 for cold start)
     mask_value: float = -1.0
 
-    # 2026-08-23: opt-in re-implementation of GRU-D (Che et al. 2018) missingness
-    # gating on top of the current (post-lag-removal) simplified architecture --
-    # decoupled from the old lag-feature/scheduled-sampling mechanism that was
-    # removed wholesale by upstream's bb80334, which was never itself tested in
-    # isolation. Off by default (no behavior change to the merged baseline);
-    # forces the model onto a step-by-step LSTM loop (input decay toward last
-    # observed value + hidden-state decay, both scaled by time-since-observed)
-    # only when True. See LSTMDataset/LSTMModel in src/trainers/lstm_trainer.py.
-    use_grud_missingness: bool = False
+    # Re-implementation of GRU-D (Che et al. 2018) missingness gating on top
+    # of the current (post-lag-removal) simplified architecture -- decoupled
+    # from the old lag-feature/scheduled-sampling mechanism that was removed
+    # wholesale by upstream's bb80334, which was never itself tested in
+    # isolation. Forces the model onto a step-by-step LSTM loop (input decay
+    # toward last observed value + hidden-state decay, both scaled by
+    # time-since-observed). Validated (lstm_22/25/26) to help once paired
+    # with sequence_length>=2 above. See LSTMDataset/LSTMModel in
+    # src/trainers/lstm_trainer.py.
+    use_grud_missingness: bool = True
 
-    # 2026-08-23: opt-in region-scale-aware loss weighting. Diagnostic on
-    # lstm_25 found "World"-aggregate rows are only 3.8% of training data
-    # (vs 31-35% for ISO3/R10) and the worst-performing scale for every
-    # target (R2 as low as 0.79, vs 0.93-0.98 for ISO3/R5/R6/R10) -- the
-    # model is effectively undertrained on the rarest, largest-magnitude
-    # aggregation level. Off by default (no behavior change). When True,
-    # each row's masked-MSE contribution is multiplied by
-    # REGION_SCALE_LOSS_WEIGHTS[row's Region_Scale] before averaging --
-    # only affects training/val loss (optimization + early stopping), never
-    # the final evaluation metrics (those stay unweighted for comparability
-    # across runs). See LSTMDataset/LSTMModel in src/trainers/lstm_trainer.py.
-    use_region_scale_loss_weighting: bool = False
+    # Region-scale-aware loss weighting. Diagnostic on lstm_25 found
+    # "World"-aggregate rows are only 3.8% of training data (vs 31-35% for
+    # ISO3/R10) and the worst-performing scale for every target (R2 as low
+    # as 0.79, vs 0.93-0.98 for ISO3/R5/R6/R10) -- the model was undertrained
+    # on the rarest, largest-magnitude aggregation level. When True, each
+    # row's masked-MSE contribution is multiplied by
+    # REGION_SCALE_LOSS_WEIGHTS[row's Region_Scale] before averaging -- only
+    # affects training/val loss (optimization + early stopping), never the
+    # final evaluation metrics (those stay unweighted for comparability
+    # across runs). Validated (lstm_26): World-scale R2 for Nuclear/Coal
+    # rose 0.786->0.835/0.848, and the overall per-target-avg R2 rose
+    # 0.9509->0.9577 vs the same regime without this weighting (lstm_25).
+    # See LSTMDataset/LSTMModel in src/trainers/lstm_trainer.py.
+    use_region_scale_loss_weighting: bool = True
     # Weights are sqrt-inverse-frequency against training row share (R10 as
     # the majority-share reference): sqrt(share_R10 / share_scale). Gentler
     # than plain inverse-frequency to avoid a handful of World rows

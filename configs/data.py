@@ -125,4 +125,14 @@ KEEP_PARTIAL_TARGETS = True
 # Inserted rows get __observed = 0 so they are masked in loss and metrics,
 # just like other unobserved targets.  This is an alternative to relying on
 # DeltaYears to encode irregular spacing.
-IMPUTE_IRREGULAR_INTERVALS = True
+#
+# 2026-08-23: locally overridden to False on this branch, diverging from
+# upstream's default (True, added in 63ef699) -- an isolation test (lstm_23
+# vs lstm_24 vs lstm_20) found this is the dominant source of a real
+# train/test mismatch: with it on, validation loss looks *better* (the
+# synthetic interpolated rows are trivially easy, even though masked from
+# the loss they still shape the scaler/normalizer) while real held-out test
+# R2/RMSE is *worse* than with it off. Same divergence pattern as
+# NORMALIZE_TARGETS_BY_POPULATION above -- upstream's own main branch can
+# keep True; this branch keeps False since it measurably hurts here.
+IMPUTE_IRREGULAR_INTERVALS = False

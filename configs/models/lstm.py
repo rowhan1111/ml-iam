@@ -82,6 +82,9 @@ class LSTMTrainerConfig:
     # accuracy even leak-free (R2=0.844 with vs 0.957 without, per-target-avg
     # metric). Reverted to upstream's tested default rather than carrying
     # sequence_length=2 forward for a rationale that no longer applies.
+    # (2026-08-23: briefly bumped back to 2 to re-test GRU-D's hidden-state
+    # decay term, which is a no-op at seq_len=1 -- see lstm_22. Reverted here
+    # once that run's train phase had started.)
     sequence_length: int = 1  # Number of historical timesteps fed into the model
     target_offset: int = 0  # Set 1 for warm start: reserves encoder context for future predictions (set 0 for cold start)
     mask_value: float = -1.0

@@ -54,7 +54,7 @@ from configs.data import (
     REGION_CATEGORIES,
     POPULATION_COLUMN,
 )
-from src.data.preprocess import denormalize_by_population
+from src.data.preprocess import denormalize_by_population, set_region_categories
 from src.trainers.evaluation import test_xgb_autoregressively
 from src.utils.run_store import RunStore
 from src.utils.utils import get_run_root
@@ -840,6 +840,13 @@ def main():
     store = RunStore(run_id)
     cache = store.load_processed_data()
     logger.info("Loaded processed data: %d rows", len(cache))
+
+    # REGION_CATEGORIES (the Region-embedding vocabulary, ordinal-encoded at
+    # train time) is a dynamically-populated global -- this script previously
+    # never populated it, so every Region code collapsed to -1 and crashed
+    # the embedding lookup for any LSTM run using Region embeddings.
+    if "Region" in cache.columns:
+        set_region_categories(cache["Region"])
 
     if model_type == "lstm" and not artifacts.get("model_family_categories"):
         raise RuntimeError(

@@ -458,10 +458,16 @@ class LSTMModel(LightningModule):
         # use_target_loss_weighting): a fixed [output_size] multiplier
         # applied per-target in _masked_mse, ordered to match `targets`.
         # None/all-1.0 (default) is a no-op -- identical to unweighted MSE.
+        # persistent=False: NOT part of the saved state_dict, so it's just
+        # recomputed fresh from the target_weights hyperparameter (itself
+        # saved/restored via save_hyperparameters()) on every load -- keeps
+        # checkpoints trained before this feature existed loadable under
+        # strict=True (their state_dict has no such key at all).
         if target_weights is not None:
-            self.register_buffer("target_weight_vec", torch.tensor(target_weights, dtype=torch.float32))
+            weight_tensor = torch.tensor(target_weights, dtype=torch.float32)
         else:
-            self.register_buffer("target_weight_vec", torch.ones(output_size, dtype=torch.float32))
+            weight_tensor = torch.ones(output_size, dtype=torch.float32)
+        self.register_buffer("target_weight_vec", weight_tensor, persistent=False)
 
         self.optimizer_name = optimizer
         self.weight_decay = weight_decay

@@ -143,6 +143,7 @@ def load_artifacts(run_id: str):
             "model_family_categories": meta.get("lstm_model_family_categories"),
             "sequence_length": meta.get("lstm_sequence_length", config.sequence_length),
             "target_offset": meta.get("lstm_target_offset", config.target_offset),
+            "use_grud_missingness": meta.get("lstm_use_grud_missingness", config.use_grud_missingness),
             "config": config,
         }
 
@@ -562,6 +563,7 @@ def _infer_lstm(artifacts, synthetic, features, targets):
         scaler_X=scaler_X, scaler_y=scaler_y,
         fit_scalers=False,
         categorical_features=categorical_features,
+        use_grud_missingness=artifacts.get("use_grud_missingness", False),
     )
     loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=False,
                         num_workers=1, persistent_workers=False)

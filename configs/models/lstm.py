@@ -204,8 +204,13 @@ class LSTMTrainerConfig:
     # Extensible list: add more targets if the same zero-inflated shape shows
     # up elsewhere (Coal and Solar have the next-highest zero-fractions,
     # 1.2-1.4%, well below Nuclear's 6.6% -- not included by default).
-    # Off by default (no behavior change).
-    use_log1p_target_transform: bool = False
+    # Validated (lstm_30 vs lstm_26): Nuclear's negative-prediction rate fell
+    # 6.93%->2.90% (worst case -3509->-376 PJ), median trajectory sMAPE fell
+    # 44.5%->31.1%, p90 142.7%->111.1% -- with the aggregate metrics
+    # essentially unchanged (R2=0.9578/0.9660 vs 0.9577/0.9663, MAE actually
+    # improved 1383.50->1364.09). A clean, low-risk win with no observed
+    # downside -- promoted to the default.
+    use_log1p_target_transform: bool = True
     log1p_transform_targets: List[str] = field(default_factory=lambda: ["Primary Energy|Nuclear"])
 
     # Early stopping

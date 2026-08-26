@@ -144,6 +144,7 @@ def load_artifacts(run_id: str):
             "sequence_length": meta.get("lstm_sequence_length", config.sequence_length),
             "target_offset": meta.get("lstm_target_offset", config.target_offset),
             "use_grud_missingness": meta.get("lstm_use_grud_missingness", config.use_grud_missingness),
+            "log1p_targets": meta.get("lstm_log1p_targets"),
             "config": config,
         }
 
@@ -564,6 +565,7 @@ def _infer_lstm(artifacts, synthetic, features, targets):
         fit_scalers=False,
         categorical_features=categorical_features,
         use_grud_missingness=artifacts.get("use_grud_missingness", False),
+        log1p_targets=artifacts.get("log1p_targets"),
     )
     loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=False,
                         num_workers=1, persistent_workers=False)
@@ -579,6 +581,12 @@ def _infer_lstm(artifacts, synthetic, features, targets):
         preds_array = preds_array.squeeze(axis=1)
 
     preds_unscaled = scaler_y.inverse_transform(preds_array)
+
+    log1p_targets = artifacts.get("log1p_targets")
+    if log1p_targets:
+        log1p_indices = [targets.index(t) for t in log1p_targets if t in targets]
+        if log1p_indices:
+            preds_unscaled[:, log1p_indices] = np.expm1(preds_unscaled[:, log1p_indices])
 
     # Align predictions with data rows (sequence alignment)
     aligned = np.full((len(data), len(targets)), np.nan)

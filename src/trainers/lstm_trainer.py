@@ -104,6 +104,7 @@ class LSTMDataset(Dataset):
         use_grud_missingness: bool = False,
         region_scale_loss_weights: Optional[Dict[str, float]] = None,
         aux_head_features: Optional[List[str]] = None,
+        log1p_targets: Optional[List[str]] = None,
     ):
         from configs.data import INDEX_COLUMNS
         from src.data.preprocess import observed_mask_columns
@@ -162,6 +163,19 @@ class LSTMDataset(Dataset):
         y = data[targets].values.copy()
         # Fill NaN targets with 0 for scaling (mask handles loss weighting)
         y = np.where(np.isnan(y), 0.0, y)
+
+        # log1p target transform (opt-in, see LSTMTrainerConfig.
+        # use_log1p_target_transform): applied to specific zero-inflated/
+        # heavy-tailed targets (e.g. Primary Energy|Nuclear) BEFORE scaler_y
+        # fit/transform. log1p(0)=0, so this is safe post-NaN-fill; inverted
+        # with expm1 right after scaler_y.inverse_transform at predict time
+        # (see predict_lstm) -- guarantees non-negative predictions after
+        # inversion, unlike plain MSE on the linear scale.
+        self.log1p_target_indices: List[int] = [
+            targets.index(t) for t in (log1p_targets or []) if t in targets
+        ]
+        if self.log1p_target_indices:
+            y[:, self.log1p_target_indices] = np.log1p(y[:, self.log1p_target_indices])
 
         # Handle NaN values in continuous features
         X_cont_filled = X_cont.fillna(mask_value).astype(np.float32)
@@ -785,6 +799,7 @@ def create_lstm_datasets(
     use_grud_missingness: bool = False,
     region_scale_loss_weights: Optional[Dict[str, float]] = None,
     aux_head_features: Optional[List[str]] = None,
+    log1p_targets: Optional[List[str]] = None,
 ) -> Tuple[LSTMDataset, LSTMDataset]:
     """Create LSTM datasets for training and validation with proper group handling."""
     categorical_features = categorical_features or []
@@ -816,6 +831,7 @@ def create_lstm_datasets(
         use_grud_missingness=use_grud_missingness,
         region_scale_loss_weights=region_scale_loss_weights,
         aux_head_features=aux_head_features,
+        log1p_targets=log1p_targets,
     )
 
     val_dataset = LSTMDataset(
@@ -830,6 +846,7 @@ def create_lstm_datasets(
         use_grud_missingness=use_grud_missingness,
         region_scale_loss_weights=region_scale_loss_weights,
         aux_head_features=aux_head_features,
+        log1p_targets=log1p_targets,
     )
 
     return train_dataset, val_dataset, encoded_features
@@ -1415,6 +1432,9 @@ def train_final_lstm(
     target_weights = None
     if _default_cfg.use_target_loss_weighting:
         target_weights = [_default_cfg.target_loss_weights.get(t, 1.0) for t in targets]
+    log1p_targets = (
+        _default_cfg.log1p_transform_targets if _default_cfg.use_log1p_target_transform else None
+    )
 
     # Use the same train/val split as the search phase: scalers fit on train_data
     train_dataset, val_dataset, encoded_features = create_lstm_datasets(
@@ -1425,6 +1445,7 @@ def train_final_lstm(
         use_grud_missingness=use_grud_missingness,
         region_scale_loss_weights=region_scale_loss_weights,
         aux_head_features=aux_head_features,
+        log1p_targets=log1p_targets,
     )
     non_numeric_cols = _infer_non_numeric_feature_columns(train_data, [f for f in features if f not in categorical_features])
     grud_feature_indices = [encoded_features.index(name) for name in train_dataset.grud_feature_names]
@@ -1517,6 +1538,7 @@ def train_final_lstm(
         session_state["lstm_use_region_scale_loss_weighting"] = _default_cfg.use_region_scale_loss_weighting
         session_state["lstm_use_shap_aux_heads"] = _default_cfg.use_shap_aux_heads
         session_state["lstm_use_target_loss_weighting"] = _default_cfg.use_target_loss_weighting
+        session_state["lstm_log1p_targets"] = log1p_targets
         session_state["lstm_shap_aux_head_features"] = train_dataset.aux_feature_names
 
 
@@ -1546,6 +1568,7 @@ def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:
     sequence_length = session_state.get("lstm_sequence_length", LSTMTrainerConfig().sequence_length)
     target_offset = session_state.get("lstm_target_offset", LSTMTrainerConfig().target_offset)
     use_grud_missingness = session_state.get("lstm_use_grud_missingness", LSTMTrainerConfig().use_grud_missingness)
+    log1p_targets = session_state.get("lstm_log1p_targets")
 
     if config is None or scaler_X is None or scaler_y is None:
         raise ValueError("LSTM config and scalers not found in session state")
@@ -1583,6 +1606,7 @@ def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:
         fit_scalers=False,
         categorical_features=categorical_features,
         use_grud_missingness=use_grud_missingness,
+        log1p_targets=log1p_targets,
     )
 
     test_loader = DataLoader(
@@ -1608,6 +1632,14 @@ def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:
         predictions_array = predictions_array.squeeze(axis=1)
 
     predictions_unscaled = scaler_y.inverse_transform(predictions_array)
+
+    # Invert log1p on whichever targets it was applied to (see LSTMDataset,
+    # LSTMTrainerConfig.use_log1p_target_transform) -- expm1 also guarantees
+    # non-negative predictions for those targets, unlike the raw linear scale.
+    if log1p_targets:
+        log1p_indices = [targets.index(t) for t in log1p_targets if t in targets]
+        if log1p_indices:
+            predictions_unscaled[:, log1p_indices] = np.expm1(predictions_unscaled[:, log1p_indices])
 
     aligned_preds = np.full((len(test_data), len(targets)), np.nan)
     pred_idx = 0

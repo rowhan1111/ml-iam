@@ -189,6 +189,25 @@ class LSTMTrainerConfig:
         "Emissions|N2O": 0.86,
     })
 
+    # log1p target transform. Diagnostic (2026-08-26, per-trajectory eval
+    # harness) found Primary Energy|Nuclear is uniquely zero-inflated (6.6%
+    # exactly-zero rows, ~5x every other target) with a wide right tail
+    # (p95/median=19.4x) -- and the model was predicting physically
+    # impossible NEGATIVE nuclear output (down to -1002 PJ) on flat-zero
+    # trajectories, plus large unstructured noise where the true value never
+    # moves. Root cause: plain MSE on a linearly-scaled, heavily zero-
+    # inflated/skewed target doesn't respect that shape. log1p (applied to
+    # the per-capita-normalized value before scaler_y fit/transform, inverted
+    # with expm1 right after scaler_y.inverse_transform -- see LSTMDataset
+    # and predict_lstm) compresses the skew AND guarantees non-negative
+    # predictions after inversion (expm1(anything) > -1), in one mechanism.
+    # Extensible list: add more targets if the same zero-inflated shape shows
+    # up elsewhere (Coal and Solar have the next-highest zero-fractions,
+    # 1.2-1.4%, well below Nuclear's 6.6% -- not included by default).
+    # Off by default (no behavior change).
+    use_log1p_target_transform: bool = False
+    log1p_transform_targets: List[str] = field(default_factory=lambda: ["Primary Energy|Nuclear"])
+
     # Early stopping
     monitor: str = "val_loss"
     mode: str = "min"

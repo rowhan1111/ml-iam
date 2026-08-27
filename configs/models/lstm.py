@@ -215,8 +215,15 @@ class LSTMTrainerConfig:
     # 0.5*log_var regularizer (prevents the trivial all-zero-weight
     # collapse). Supersedes target_loss_weights when both are set (a
     # warning is logged; the fixed weights are ignored, not compounded).
-    # Off by default (no behavior change). See LSTMModel._masked_mse.
-    use_uncertainty_weighting: bool = False
+    # Validated (lstm_32 vs lstm_30): 7/9 targets' R2 improved (only Coal
+    # -0.010 and N2O -0.003 slipped), per-target-avg R2 rose 0.9578->0.9590
+    # (best of any run), at a small cost in magnitude-weighted MAE/RMSE
+    # (1364->1388 / 4414->4426). Interestingly it learned the OPPOSITE of
+    # the hand-tuned lstm_29 weights -- down-weighting the noisy targets
+    # (Coal/Nuclear/Solar) rather than up-weighting them -- and Nuclear
+    # still improved, via reduced cross-task interference. Promoted to the
+    # default. See LSTMModel._masked_mse.
+    use_uncertainty_weighting: bool = True
 
     # log1p target transform. Diagnostic (2026-08-26, per-trajectory eval
     # harness) found Primary Energy|Nuclear is uniquely zero-inflated (6.6%

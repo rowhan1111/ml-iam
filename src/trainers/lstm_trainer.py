@@ -105,6 +105,7 @@ class LSTMDataset(Dataset):
         region_scale_loss_weights: Optional[Dict[str, float]] = None,
         aux_head_features: Optional[List[str]] = None,
         log1p_targets: Optional[List[str]] = None,
+        region_loss_weights: Optional[Dict[str, float]] = None,
     ):
         from configs.data import INDEX_COLUMNS
         from src.data.preprocess import observed_mask_columns
@@ -129,6 +130,26 @@ class LSTMDataset(Dataset):
             ).to_numpy(dtype=np.float32)
         else:
             self._loss_weight = np.ones(len(data), dtype=np.float32)
+
+        # Per-country loss weighting (opt-in, see LSTMTrainerConfig.
+        # use_region_loss_weighting): per-row weight looked up by that row's
+        # Region (a specific country/aggregate, more granular than
+        # Region_Scale above) -- multiplies into the same _loss_weight, so
+        # both mechanisms compose. Region is already ordinal-encoded (int) by
+        # the time LSTMDataset sees it, so weights (keyed by name) are looked
+        # up via REGION_CATEGORIES' index, defaulting to 1.0 for any region
+        # not in the map or not yet in REGION_CATEGORIES (e.g. if it's empty
+        # at construction time -- a no-op in that case, not an error).
+        if region_loss_weights and "Region" in data.columns:
+            from configs.data import REGION_CATEGORIES
+            code_to_weight = {
+                REGION_CATEGORIES.index(name): w
+                for name, w in region_loss_weights.items()
+                if name in REGION_CATEGORIES
+            }
+            if code_to_weight:
+                region_weight = data["Region"].map(lambda c: code_to_weight.get(c, 1.0)).to_numpy(dtype=np.float32)
+                self._loss_weight = self._loss_weight * region_weight
 
         # Separate continuous features (to be scaled) from categorical (kept as int codes)
         continuous_features = [f for f in features if f not in self.categorical_features]
@@ -800,6 +821,7 @@ def create_lstm_datasets(
     region_scale_loss_weights: Optional[Dict[str, float]] = None,
     aux_head_features: Optional[List[str]] = None,
     log1p_targets: Optional[List[str]] = None,
+    region_loss_weights: Optional[Dict[str, float]] = None,
 ) -> Tuple[LSTMDataset, LSTMDataset]:
     """Create LSTM datasets for training and validation with proper group handling."""
     categorical_features = categorical_features or []
@@ -832,6 +854,7 @@ def create_lstm_datasets(
         region_scale_loss_weights=region_scale_loss_weights,
         aux_head_features=aux_head_features,
         log1p_targets=log1p_targets,
+        region_loss_weights=region_loss_weights,
     )
 
     val_dataset = LSTMDataset(
@@ -847,6 +870,7 @@ def create_lstm_datasets(
         region_scale_loss_weights=region_scale_loss_weights,
         aux_head_features=aux_head_features,
         log1p_targets=log1p_targets,
+        region_loss_weights=region_loss_weights,
     )
 
     return train_dataset, val_dataset, encoded_features
@@ -1435,6 +1459,9 @@ def train_final_lstm(
     log1p_targets = (
         _default_cfg.log1p_transform_targets if _default_cfg.use_log1p_target_transform else None
     )
+    region_loss_weights = (
+        _default_cfg.region_loss_weights if _default_cfg.use_region_loss_weighting else None
+    )
 
     # Use the same train/val split as the search phase: scalers fit on train_data
     train_dataset, val_dataset, encoded_features = create_lstm_datasets(
@@ -1446,6 +1473,7 @@ def train_final_lstm(
         region_scale_loss_weights=region_scale_loss_weights,
         aux_head_features=aux_head_features,
         log1p_targets=log1p_targets,
+        region_loss_weights=region_loss_weights,
     )
     non_numeric_cols = _infer_non_numeric_feature_columns(train_data, [f for f in features if f not in categorical_features])
     grud_feature_indices = [encoded_features.index(name) for name in train_dataset.grud_feature_names]
@@ -1539,6 +1567,7 @@ def train_final_lstm(
         session_state["lstm_use_shap_aux_heads"] = _default_cfg.use_shap_aux_heads
         session_state["lstm_use_target_loss_weighting"] = _default_cfg.use_target_loss_weighting
         session_state["lstm_log1p_targets"] = log1p_targets
+        session_state["lstm_use_region_loss_weighting"] = _default_cfg.use_region_loss_weighting
         session_state["lstm_shap_aux_head_features"] = train_dataset.aux_feature_names
 
 

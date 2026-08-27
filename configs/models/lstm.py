@@ -126,6 +126,22 @@ class LSTMTrainerConfig:
         "World": 3.04,
     })
 
+    # Per-country loss weighting. Per-trajectory eval harness (2026-08-26)
+    # found IDN is the single worst-tracked ISO3 country by a wide margin
+    # (median trajectory sMAPE 40.5%, vs 26.7% for the next real-sample
+    # country BRA, down to 13.6-15.1% for the best-tracked -- USA/KOR/EU).
+    # Composes with region_scale_loss_weights above (multiplied together)
+    # rather than replacing it. Weight is sqrt(IDN_median_smape /
+    # mean_of_major_countries_median_smape) = sqrt(40.5/21.9) ~= 1.36 --
+    # same gentle sqrt convention as region_scale_loss_weights, deliberately
+    # NOT the more aggressive raw-ratio convention target_loss_weights used
+    # (that one produced a net-negative aggregate tradeoff, see lstm_29).
+    # Off by default (no behavior change).
+    use_region_loss_weighting: bool = False
+    region_loss_weights: Dict[str, float] = field(default_factory=lambda: {
+        "IDN": 1.36,
+    })
+
     # SHAP-guided auxiliary forecasting heads: extra small linear heads off
     # the same final LSTM hidden representation as the primary targets, each
     # forecasting one real driver feature's own value ONE STEP BEYOND the

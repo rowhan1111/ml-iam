@@ -50,12 +50,20 @@ def _install_warning_filters() -> None:
 
 
 def _seed(model: str) -> None:
-    """Set reproducibility seeds. Lazy-imports to avoid pulling in torch for XGB."""
+    """Set reproducibility seeds. Lazy-imports to avoid pulling in torch for XGB.
+
+    ML_IAM_SEED overrides the training seed (default 0) -- used for
+    seed-variance replicates. Deliberately does NOT touch configs.data.
+    SPLIT_SEED, so the train/val/test split (and therefore the test set)
+    stays identical across replicates; only training stochasticity
+    (init, shuffling, dropout) varies.
+    """
     import numpy as np
-    np.random.seed(0)
+    seed = int(os.environ.get("ML_IAM_SEED", "0"))
+    np.random.seed(seed)
     if model in ("lstm", "tft"):
         from lightning.pytorch import seed_everything
-        seed_everything(0, workers=True)
+        seed_everything(seed, workers=True)
 
 
 def _is_primary_rank() -> bool:

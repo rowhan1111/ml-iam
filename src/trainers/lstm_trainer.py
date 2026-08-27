@@ -431,6 +431,7 @@ class LSTMModel(LightningModule):
         n_aux_heads: int = 0,
         aux_loss_weight: float = 0.0,
         target_weights: Optional[List[float]] = None,
+        use_uncertainty_weighting: bool = False,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -503,6 +504,23 @@ class LSTMModel(LightningModule):
         else:
             weight_tensor = torch.ones(output_size, dtype=torch.float32)
         self.register_buffer("target_weight_vec", weight_tensor, persistent=False)
+
+        # Uncertainty weighting (Kendall, Gal & Cipolla 2018, "Multi-Task
+        # Learning Using Uncertainty to Weigh Losses") -- opt-in (see
+        # LSTMTrainerConfig.use_uncertainty_weighting), and a principled
+        # replacement for target_weight_vec's hand-picked fixed multipliers:
+        # a learnable log-variance per target, combined into the loss as
+        # exp(-log_var_j)*mse_j + 0.5*log_var_j in _masked_mse. The
+        # regularizer term prevents the trivial "set every weight to 0"
+        # collapse. Registered as a real nn.Parameter (trained by the same
+        # optimizer as everything else via self.parameters()), and only
+        # when the flag is on -- unlike target_weight_vec this is NOT
+        # registered when off, so there's no checkpoint-compatibility
+        # mismatch (old checkpoints simply have no such key, matching a
+        # freshly-constructed off-mode model exactly).
+        self.use_uncertainty_weighting = use_uncertainty_weighting
+        if self.use_uncertainty_weighting:
+            self.log_vars = nn.Parameter(torch.zeros(output_size, dtype=torch.float32))
 
         self.optimizer_name = optimizer
         self.weight_decay = weight_decay
@@ -682,19 +700,33 @@ class LSTMModel(LightningModule):
         """MSE masked to originally-observed target elements only.
 
         sample_weight: optional [batch] per-row weight (e.g. region-scale-aware
-        loss weighting, see LSTMTrainerConfig.use_region_scale_loss_weighting).
-        Defaults to all-1.0 from LSTMDataset when the feature is off, so this
-        is a no-op unless the toggle is enabled.
+        or per-country loss weighting -- LSTMTrainerConfig.
+        use_region_scale_loss_weighting / use_region_loss_weighting). Defaults
+        to all-1.0 from LSTMDataset when both are off, so this is a no-op
+        unless one is enabled. Orthogonal to (and composes with) the
+        per-target weighting below since it operates on rows, not targets.
 
-        Always also applies self.target_weight_vec, a fixed [n_targets]
-        per-target multiplier (see LSTMTrainerConfig.use_target_loss_weighting)
-        -- defaults to all-1.0 (registered in __init__), so this is likewise
-        a no-op unless that toggle is enabled.
+        Per-target weighting is either a fixed multiplier (self.target_weight_vec,
+        see LSTMTrainerConfig.use_target_loss_weighting) or, when
+        self.use_uncertainty_weighting is set, a learned one (Kendall, Gal &
+        Cipolla 2018): each target's own masked MSE is computed separately,
+        then combined as exp(-log_var_j)*mse_j + 0.5*log_var_j -- the
+        regularizer term stops the trivial "set every weight to 0" collapse.
+        Both default to a no-op (all-1.0 / uncertainty weighting off).
         """
         sq_err = (y_hat - y) ** 2
-        weighted_obs = target_obs * self.target_weight_vec
+        weighted_obs = target_obs
         if sample_weight is not None:
             weighted_obs = weighted_obs * sample_weight.unsqueeze(-1)
+
+        if self.use_uncertainty_weighting:
+            per_target_num = (sq_err * weighted_obs).sum(dim=0)       # [n_targets]
+            per_target_den = weighted_obs.sum(dim=0).clamp(min=1)     # [n_targets]
+            per_target_mse = per_target_num / per_target_den
+            precision = torch.exp(-self.log_vars)
+            return (precision * per_target_mse + 0.5 * self.log_vars).sum()
+
+        weighted_obs = weighted_obs * self.target_weight_vec
         return (sq_err * weighted_obs).sum() / weighted_obs.sum().clamp(min=1)
 
     def _step_with_optional_aux(self, batch, log_name):
@@ -951,6 +983,7 @@ def create_lstm_model(
         n_aux_heads=n_aux_heads,
         aux_loss_weight=config.shap_aux_loss_weight,
         target_weights=target_weights,
+        use_uncertainty_weighting=config.use_uncertainty_weighting,
     )
 
 
@@ -1454,7 +1487,13 @@ def train_final_lstm(
         _default_cfg.shap_aux_head_features if _default_cfg.use_shap_aux_heads else None
     )
     target_weights = None
-    if _default_cfg.use_target_loss_weighting:
+    if _default_cfg.use_target_loss_weighting and _default_cfg.use_uncertainty_weighting:
+        logging.warning(
+            "Both use_target_loss_weighting and use_uncertainty_weighting are set -- "
+            "uncertainty weighting supersedes the fixed target_loss_weights (which "
+            "will be ignored) rather than compounding with it."
+        )
+    elif _default_cfg.use_target_loss_weighting:
         target_weights = [_default_cfg.target_loss_weights.get(t, 1.0) for t in targets]
     log1p_targets = (
         _default_cfg.log1p_transform_targets if _default_cfg.use_log1p_target_transform else None
@@ -1568,6 +1607,7 @@ def train_final_lstm(
         session_state["lstm_use_target_loss_weighting"] = _default_cfg.use_target_loss_weighting
         session_state["lstm_log1p_targets"] = log1p_targets
         session_state["lstm_use_region_loss_weighting"] = _default_cfg.use_region_loss_weighting
+        session_state["lstm_use_uncertainty_weighting"] = _default_cfg.use_uncertainty_weighting
         session_state["lstm_shap_aux_head_features"] = train_dataset.aux_feature_names
 
 

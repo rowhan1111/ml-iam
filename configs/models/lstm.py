@@ -205,6 +205,19 @@ class LSTMTrainerConfig:
         "Emissions|N2O": 0.86,
     })
 
+    # Uncertainty weighting (Kendall, Gal & Cipolla, "Multi-Task Learning
+    # Using Uncertainty to Weigh Losses", CVPR 2018). A principled
+    # alternative to target_loss_weights' hand-picked fixed multipliers --
+    # which produced a net-negative aggregate tradeoff when tested (lstm_29:
+    # Nuclear/Coal improved, but Oil/Solar/Wind/CH4 lost more in aggregate)
+    # -- learns a per-target log-variance jointly with the rest of the
+    # model, weighting each target's masked MSE by exp(-log_var) with a
+    # 0.5*log_var regularizer (prevents the trivial all-zero-weight
+    # collapse). Supersedes target_loss_weights when both are set (a
+    # warning is logged; the fixed weights are ignored, not compounded).
+    # Off by default (no behavior change). See LSTMModel._masked_mse.
+    use_uncertainty_weighting: bool = False
+
     # log1p target transform. Diagnostic (2026-08-26, per-trajectory eval
     # harness) found Primary Energy|Nuclear is uniquely zero-inflated (6.6%
     # exactly-zero rows, ~5x every other target) with a wide right tail

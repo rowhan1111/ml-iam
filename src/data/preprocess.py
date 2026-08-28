@@ -694,6 +694,34 @@ def prepare_features_and_targets_sequence(
         prepared.groupby(group_cols)['Year'].diff().fillna(0).astype(int)
     )
 
+    # Explicit per-driver velocity features (opt-in, see configs.data.
+    # ADD_VELOCITY_FEATURES): (value_t - value_{t-1}) / DeltaYears within each
+    # series, 0.0 where undefined (first row / zero gap). Computed on the raw
+    # driver columns before scaling/imputation; NaN driver values propagate
+    # into NaN velocities, which downstream median-imputation handles like
+    # any other missing feature value.
+    from configs.data import ADD_VELOCITY_FEATURES, CATEGORICAL_COLUMNS
+    if ADD_VELOCITY_FEATURES:
+        vel_sources = [
+            f for f in features
+            if f not in CATEGORICAL_COLUMNS
+            and pd.api.types.is_numeric_dtype(prepared[f])
+        ]
+        diffs = prepared.groupby(group_cols)[vel_sources].diff()
+        dy = prepared['DeltaYears'].replace(0, np.nan)
+        vel = diffs.div(dy, axis=0)
+        vel.columns = [f"{c}__velocity" for c in vel_sources]
+        # First row of each series has no previous value -> define as 0.0
+        # (no observed change), NOT missing -- keeps these columns NaN-free
+        # except where the underlying driver itself is missing.
+        first_row_mask = prepared['DeltaYears'] == 0
+        vel[first_row_mask.values] = vel[first_row_mask.values].fillna(0.0)
+        prepared = pd.concat([prepared, vel], axis=1)
+        features = features + list(vel.columns)
+        logging.info(
+            "Added %d velocity features (ADD_VELOCITY_FEATURES=True)", len(vel.columns)
+        )
+
     return prepared, features, targets
 
 

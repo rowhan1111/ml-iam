@@ -136,3 +136,14 @@ KEEP_PARTIAL_TARGETS = True
 # NORMALIZE_TARGETS_BY_POPULATION above -- upstream's own main branch can
 # keep True; this branch keeps False since it measurably hurts here.
 IMPUTE_IRREGULAR_INTERVALS = False
+
+# When True, add an explicit velocity feature per continuous driver:
+# (value_t - value_{t-1}) / DeltaYears within each (Model, Scenario, Region)
+# series, 0.0 where undefined (first row of a series). Motivation
+# (2026-08-27, per-trajectory eval harness): trajectory error correlates
+# with trend strength for 7/9 targets (Spearman 0.43-0.63) -- at
+# sequence_length=2 the model must infer each driver's slope from two
+# 5-years-apart raw levels, so hand it the slope directly instead. Drivers
+# are exogenous inputs, so this uses no information the model doesn't
+# already receive -- purely a re-parameterization, no leakage.
+ADD_VELOCITY_FEATURES = False

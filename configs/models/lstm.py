@@ -285,18 +285,25 @@ class LSTMTrainerConfig:
 class LSTMSearchSpace:
     """Hyperparameter search space for LSTM model."""
 
-    # Model architecture search space - heavily reduced for better coverage
-    hidden_size: List[int] = field(default_factory=lambda: [64, 128])
-    num_layers: List[int] = field(default_factory=lambda: [2, 3])
+    # Model architecture search space
+    # 2026-08-28: modernized for the current regime (GRU-D + seq2 +
+    # uncertainty weighting) -- the old space predated all of it. hidden_size
+    # gains 256; learning_rate widens around the current 0.02 (uncertainty
+    # weighting changed the loss scale entirely, so the old tuning is stale);
+    # batch_size drops the 64/128 options (measured 3.5x slower wall-clock
+    # per epoch with no accuracy benefit at this model size -- see the
+    # 2026-08-14 batch_size=2048 note on LSTMTrainerConfig).
+    hidden_size: List[int] = field(default_factory=lambda: [64, 128, 256])
+    num_layers: List[int] = field(default_factory=lambda: [1, 2, 3])
     dropout: List[float] = field(default_factory=lambda: [0.1, 0.2])
 
     # Dense layers
     dense_hidden_size: List[int] = field(default_factory=lambda: [64, 128])
     dense_dropout: List[float] = field(default_factory=lambda: [0.0, 0.1])
 
-    # Training parameters - focused around optimal TFT values
-    learning_rate: List[float] = field(default_factory=lambda: [0.01, 0.02])
-    batch_size: List[int] = field(default_factory=lambda: [64, 128])
+    # Training parameters
+    learning_rate: List[float] = field(default_factory=lambda: [0.005, 0.01, 0.02, 0.04])
+    batch_size: List[int] = field(default_factory=lambda: [1024, 2048])
     weight_decay: List[float] = field(default_factory=lambda: [0.0, 1e-5])
 
     # Categorical embedding dimension

@@ -1,0 +1,18 @@
+# LSTM run WITH hyperparameter search -- first re-search since the regime
+# accumulated GRU-D + seq2 + region-scale weighting + log1p Nuclear +
+# uncertainty weighting (the prior defaults were tuned several architectural
+# generations ago, before any of those existed and before uncertainty
+# weighting changed the loss scale entirely).
+# Usage: python scripts/train_from_config.py --run configs/runs/lstm_search_run.yaml
+
+model: lstm
+
+dataset: pipeline-min10100-comp0.4-out=9vars-exclude-year-apply-base-year-interp-targets-scale-impute-2026-07-14
+
+# Only GPU 0 exists on this machine
+cuda_visible_devices:
+  default: "0"
+
+phases: [preprocess, search, train, test, plot]
+
+note: "Hyperparameter re-search under the full current regime (GRU-D, uncertainty weighting, region-scale weights, log1p Nuclear); modernized search space (batch 1024/2048, lr 0.005-0.04, hidden up to 256)."

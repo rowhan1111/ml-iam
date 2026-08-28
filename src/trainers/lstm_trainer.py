@@ -1333,17 +1333,39 @@ def hyperparameter_search_lstm_sequential(
     best_score = float("inf")
     best_params = None
 
+    # Regime knobs: search trials must train under the SAME regime as
+    # train_final_lstm (GRU-D, region-scale weighting, log1p targets,
+    # uncertainty weighting), or the search tunes hyperparameters for a
+    # model we don't actually use. Read once from config defaults, exactly
+    # like train_final_lstm does.
+    _regime = LSTMTrainerConfig()
+    _region_scale_w = _regime.region_scale_loss_weights if _regime.use_region_scale_loss_weighting else None
+    _log1p = _regime.log1p_transform_targets if _regime.use_log1p_target_transform else None
+
+    # Datasets depend only on sequence_length among the searched params --
+    # cache per seq_len (GRU-D array construction is minutes per build).
+    _ds_cache: Dict[int, tuple] = {}
+
+    def _datasets_for(seq_len: int):
+        if seq_len not in _ds_cache:
+            _ds_cache[seq_len] = create_lstm_datasets(
+                train_data, val_data, features, targets,
+                sequence_length=seq_len, target_offset=_regime.target_offset,
+                categorical_features=categorical_features,
+                use_grud_missingness=_regime.use_grud_missingness,
+                region_scale_loss_weights=_region_scale_w,
+                log1p_targets=_log1p,
+            )
+        return _ds_cache[seq_len]
+
     for i, params in enumerate(ParameterSampler(
         search_cfg.param_dist, n_iter=search_cfg.search_iter_n, random_state=0
     )):
         logging.info(f"LSTM Search Iteration {i+1}/{search_cfg.search_iter_n} - Params: {params}")
 
-        # Create datasets
-        sequence_length = int(params.get("sequence_length", LSTMTrainerConfig().sequence_length))
-        train_dataset, val_dataset, model_features = create_lstm_datasets(
-            train_data, val_data, features, targets, sequence_length=sequence_length, target_offset=LSTMTrainerConfig().target_offset,
-            categorical_features=categorical_features,
-        )
+        sequence_length = int(params.get("sequence_length", _regime.sequence_length))
+        train_dataset, val_dataset, model_features = _datasets_for(sequence_length)
+        grud_feature_indices = [model_features.index(n) for n in train_dataset.grud_feature_names]
 
         # Create data loaders
         batch_size = params.get("batch_size", 32)
@@ -1352,7 +1374,7 @@ def hyperparameter_search_lstm_sequential(
         )
 
         # Create model with search parameters
-        embedding_dim = params.get("embedding_dim", LSTMTrainerConfig().embedding_dim)
+        embedding_dim = params.get("embedding_dim", _regime.embedding_dim)
         config = LSTMTrainerConfig(
             hidden_size=params.get("hidden_size", 64),
             num_layers=params.get("num_layers", 1),
@@ -1365,6 +1387,8 @@ def hyperparameter_search_lstm_sequential(
             weight_decay=params.get("weight_decay", 0.0),
             sequence_length=sequence_length,
             embedding_dim=embedding_dim,
+            use_grud_missingness=_regime.use_grud_missingness,
+            use_uncertainty_weighting=_regime.use_uncertainty_weighting,
             max_epochs=20,  # Reduced for search
             patience=3,  # Reduced for search
             devices=1  # Use single device for sequential search
@@ -1375,6 +1399,7 @@ def hyperparameter_search_lstm_sequential(
         model = create_lstm_model(
             model_features, output_size, config,
             num_model_families=num_model_families, num_regions=num_regions,
+            grud_feature_indices=grud_feature_indices,
         )
 
         # Create trainer for search

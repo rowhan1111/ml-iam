@@ -146,6 +146,16 @@ IMPUTE_IRREGULAR_INTERVALS = False
 # 5-years-apart raw levels, so hand it the slope directly instead. Drivers
 # are exogenous inputs, so this uses no information the model doesn't
 # already receive -- purely a re-parameterization, no leakage.
+#
+# SHELVED (2026-08-28, lstm_37): with training fully healthy (after the
+# winsorization + padding-mask fixes), aggregate metrics landed at/below
+# the bottom of the identical-config seed-noise band (R2 0.9573 vs band
+# 0.9574-0.9590) AND the trend-strength/error correlations this feature
+# was built to reduce did not move (Coal 0.63->0.63, Gas 0.54->0.55).
+# Reading: the LSTM already extracts the slope signal it needs from the
+# two-step window; the trend-error correlation reflects irreducible
+# difficulty, not a missing input. Kept as a working off-by-default
+# toggle.
 ADD_VELOCITY_FEATURES = False
 # Winsorization for velocity features: clip each velocity column to its
 # [q, 1-q] quantiles before it ever reaches scaling. The first (unclipped)

@@ -342,7 +342,15 @@ class LSTMDataset(Dataset):
 
                 # Create mask for padded values
                 mask_data = X_cont_filled.iloc[start_pos:start_pos + sequence_length]
-                mask = (mask_data != mask_value).all(axis=1) if len(continuous_features) > 0 else pd.Series(True, index=mask_data.index)
+                # A timestep is padding only when EVERY feature is the sentinel
+                # (a genuinely padded row is all-sentinel). The old any-feature-
+                # equals-sentinel test misfired on real values that happen to
+                # land exactly on -1.0: velocity features produced 0.4% such
+                # rows, and the step-by-step forward path's batch-level
+                # `not mask[:, t].all()` branch amplified that to skipping the
+                # LSTM for ~100% of batches at batch_size=2048 -- the root
+                # cause of the lstm_35/36 total training stall.
+                mask = ~(mask_data == mask_value).all(axis=1) if len(continuous_features) > 0 else pd.Series(True, index=mask_data.index)
 
                 # SHAP-guided aux targets: the driver's value ONE ROW PAST the
                 # primary target -- never the window's own last-timestep value,

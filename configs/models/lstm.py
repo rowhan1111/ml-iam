@@ -32,30 +32,57 @@ class LSTMTrainerConfig:
     """Training configuration for LSTM model, following TFT pattern."""
 
     # Model architecture
-    hidden_size: int = 128
-    num_layers: int = 2
+    # 2026-08-28 (lstm_39): adopted from the first hyperparameter re-search
+    # run under the full current regime (GRU-D + seq2 + region-scale weighting
+    # + log1p Nuclear + uncertainty weighting). The previous values were tuned
+    # several architectural generations earlier -- crucially before
+    # uncertainty weighting changed the loss scale, which left learning_rate
+    # badly mistuned. Result vs the identical-config seed band
+    # (R2_avg 0.9574-0.9590, MAE 1377-1395, RMSE 4401-4475):
+    #   R2_avg 0.9690  (+0.010, ~5x the +/-0.002 seed-noise floor)
+    #   R2_pooled 0.9765, MAE 1056.69 (-331, ~33x floor), RMSE 3667.92
+    # All 9 targets improved, the largest gains on the two chronically worst
+    # (Coal +0.023, Nuclear +0.021), and MAE now beats even the pre-merge
+    # lstm_09 benchmark (1096.19) on a larger test set.
+    #
+    # Wall-clock: this is a bigger model (256/3 vs 128/2) but measured ~9s per
+    # epoch vs ~11s for the old config -- i.e. NOT slower in practice. At this
+    # scale GPU contention and data prep dominate over model size, so the
+    # accuracy gain is effectively free in time terms.
+    hidden_size: int = 256
+    num_layers: int = 3
     dropout: float = 0.1
     bidirectional: bool = False
 
     # Categorical embeddings
-    embedding_dim: int = 8
+    embedding_dim: int = 16
 
     # Dense layers after LSTM
     dense_hidden_size: int = 128
     dense_dropout: float = 0.0
 
     # Training parameters
-    learning_rate: float = 0.02
+    learning_rate: float = 0.005
     # 2026-08-14: bumped from 128. Model is tiny (~294K params) so small
     # batches were dominated by Python/kernel-launch overhead rather than GPU
     # compute -- GPU sat at ~11-12% utilization, ~191MB/15.3GB memory used.
     # Measured 3.5x faster wall-clock epochs at batch_size=2048 vs 128 (28.1s
     # -> 8.0s/epoch) with no sign of degraded convergence in a short 3-epoch
     # check. learning_rate left unchanged (tuned for the old batch size) --
-    # a full run should confirm convergence quality holds; if not, revisit
-    # learning_rate (e.g. linear/sqrt scaling with batch size) before
-    # reverting the batch size itself.
+    # (2026-08-28: the lr caveat below is now resolved -- learning_rate was
+    # re-searched jointly with the rest under this batch size, landing at
+    # 0.005. The "~294K params" figure above also predates the 256/3
+    # architecture and is no longer accurate; batch_size=2048 was re-confirmed
+    # as the right choice by that same search.)
     batch_size: int = 2048
+    # NOTE (2026-08-28): lstm_39 hit this ceiling without ever early-stopping
+    # (stopped_epoch=100, val_loss still improving), so raising it would very
+    # likely gain more accuracy. Deliberately NOT raised: wall-clock is a real
+    # constraint for this project -- the full pipeline is already ~20 min of
+    # training plus preprocessing/test/plot per run, on a box shared with
+    # other work, and every experiment this session cost a ~25-45 min cycle.
+    # Revisit as its own isolated run (so the gain is attributable) when
+    # there's time budget to spend.
     max_epochs: int = 100
     patience: int = 5
     final_patience: int = 20
@@ -67,7 +94,7 @@ class LSTMTrainerConfig:
 
     # Optimizer
     optimizer: str = "adam"
-    weight_decay: float = 0
+    weight_decay: float = 1e-5
 
     # Scheduler
     scheduler: Optional[str] = None
@@ -81,10 +108,10 @@ class LSTMTrainerConfig:
     # GRU-D (see use_grud_missingness below), which needs seq_len>=2 for its
     # hidden-state decay term to do anything (seq_len=1 gave GRU-D no history
     # to decay across -- see lstm_21 vs lstm_22). Combined with GRU-D +
-    # region-scale loss weighting (lstm_26), this is now the best result
-    # found on this branch: R2=0.9577/0.9663 (per-target/pooled), MAE=1383.50,
-    # RMSE=4394.86 -- beats every other config tested, including the
-    # pre-GRU-D, pre-both-upstream-commits lstm_19 baseline.
+    # region-scale loss weighting, seq_len=2 was confirmed again by the
+    # 2026-08-28 hyperparameter re-search, which had seq_len in its space and
+    # still chose 2. (The best result on this branch is now lstm_39 -- see the
+    # architecture note at the top of this class -- not lstm_26.)
     sequence_length: int = 2  # Number of historical timesteps fed into the model
     target_offset: int = 0  # Set 1 for warm start: reserves encoder context for future predictions (set 0 for cold start)
     mask_value: float = -1.0

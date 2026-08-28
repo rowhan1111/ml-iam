@@ -293,27 +293,39 @@ class LSTMSearchSpace:
     # batch_size drops the 64/128 options (measured 3.5x slower wall-clock
     # per epoch with no accuracy benefit at this model size -- see the
     # 2026-08-14 batch_size=2048 note on LSTMTrainerConfig).
-    hidden_size: List[int] = field(default_factory=lambda: [64, 128, 256])
-    num_layers: List[int] = field(default_factory=lambda: [1, 2, 3])
+    hidden_size: List[int] = field(default_factory=lambda: [128, 256])
+    num_layers: List[int] = field(default_factory=lambda: [2, 3])
     dropout: List[float] = field(default_factory=lambda: [0.1, 0.2])
 
     # Dense layers
-    dense_hidden_size: List[int] = field(default_factory=lambda: [64, 128])
-    dense_dropout: List[float] = field(default_factory=lambda: [0.0, 0.1])
+    dense_hidden_size: List[int] = field(default_factory=lambda: [128])
+    dense_dropout: List[float] = field(default_factory=lambda: [0.0])
 
     # Training parameters
     learning_rate: List[float] = field(default_factory=lambda: [0.005, 0.01, 0.02, 0.04])
-    batch_size: List[int] = field(default_factory=lambda: [1024, 2048])
+    batch_size: List[int] = field(default_factory=lambda: [2048])
     weight_decay: List[float] = field(default_factory=lambda: [0.0, 1e-5])
 
     # Categorical embedding dimension
-    embedding_dim: List[int] = field(default_factory=lambda: [4, 8, 16, 32])
+    embedding_dim: List[int] = field(default_factory=lambda: [8, 16])
 
-    # Sequence length to search (reintroduced)
-    sequence_length: List[int] = field(default_factory=lambda: [1, 2, 3, 4])
+    # Sequence length to search
+    sequence_length: List[int] = field(default_factory=lambda: [2, 3])
 
-    # Search configuration
-    search_iter_n: int = 48
+    # Search configuration.
+    # 2026-08-28: cut 48 -> 16. At ~6.5 min/trial, 48 trials is ~5.2h, and the
+    # measured seed-to-seed noise floor on this setup is +/-0.002 R2 -- most of
+    # those trials would differ by less than noise, i.e. unmeasurable. Random
+    # search hits the top-5% region with probability 1-0.95^n: n=16 gives ~56%,
+    # n=48 gives ~91%, at 3x the cost for distinctions we cannot resolve.
+    # The space above is also trimmed to what's still genuinely open: dims
+    # already settled empirically are fixed rather than re-searched
+    # (batch_size=2048 -- 3.5x faster with no accuracy cost, 2026-08-14;
+    # dense_hidden_size/dense_dropout -- stable across every run this session;
+    # seq_len>=2 -- required for GRU-D's hidden-state decay, seq_len=1 measured
+    # strictly worse in lstm_21). Leaves 4 open dims (hidden_size, num_layers,
+    # learning_rate, embedding_dim) plus dropout/weight_decay/seq_len.
+    search_iter_n: int = 16
 
     @property
     def param_dist(self) -> Dict[str, List]:

@@ -1342,13 +1342,25 @@ def hyperparameter_search_lstm_sequential(
     _region_scale_w = _regime.region_scale_loss_weights if _regime.use_region_scale_loss_weighting else None
     _log1p = _regime.log1p_transform_targets if _regime.use_log1p_target_transform else None
 
-    # Datasets depend only on sequence_length among the searched params --
-    # cache per seq_len (GRU-D array construction is minutes per build).
-    _ds_cache: Dict[int, tuple] = {}
+    # Datasets depend only on sequence_length among the searched params, and
+    # each build costs minutes (GRU-D array construction) and up to ~0.8GB of
+    # stacked tensors. So: sample all trials up front, sort by sequence_length,
+    # and keep exactly ONE dataset alive at a time -- rebuilding only when
+    # seq_len changes. That's 4 builds instead of 48, without the ~2.4GB of
+    # holding every seq_len variant simultaneously.
+    _sampled = sorted(
+        ParameterSampler(search_cfg.param_dist, n_iter=search_cfg.search_iter_n, random_state=0),
+        key=lambda p: int(p.get("sequence_length", _regime.sequence_length)),
+    )
+    _cur_seq_len = None
+    _cur_datasets = None
 
     def _datasets_for(seq_len: int):
-        if seq_len not in _ds_cache:
-            _ds_cache[seq_len] = create_lstm_datasets(
+        nonlocal _cur_seq_len, _cur_datasets
+        if seq_len != _cur_seq_len:
+            _cur_datasets = None  # drop the previous one before building the next
+            import gc; gc.collect()
+            _cur_datasets = create_lstm_datasets(
                 train_data, val_data, features, targets,
                 sequence_length=seq_len, target_offset=_regime.target_offset,
                 categorical_features=categorical_features,
@@ -1356,21 +1368,23 @@ def hyperparameter_search_lstm_sequential(
                 region_scale_loss_weights=_region_scale_w,
                 log1p_targets=_log1p,
             )
-        return _ds_cache[seq_len]
+            _cur_seq_len = seq_len
+        return _cur_datasets
 
-    for i, params in enumerate(ParameterSampler(
-        search_cfg.param_dist, n_iter=search_cfg.search_iter_n, random_state=0
-    )):
+    for i, params in enumerate(_sampled):
         logging.info(f"LSTM Search Iteration {i+1}/{search_cfg.search_iter_n} - Params: {params}")
 
         sequence_length = int(params.get("sequence_length", _regime.sequence_length))
         train_dataset, val_dataset, model_features = _datasets_for(sequence_length)
         grud_feature_indices = [model_features.index(n) for n in train_dataset.grud_feature_names]
 
-        # Create data loaders
+        # Create data loaders. num_workers=1 during search: the default 4 forks
+        # 4 processes per loader (8 total, each touching dataset pages), which
+        # is the dominant RAM cost of a search trial. The dataset is already
+        # fully materialized in memory, so extra workers buy little here.
         batch_size = params.get("batch_size", 32)
         train_loader, val_loader = create_lstm_dataloaders(
-            train_dataset, val_dataset, batch_size=batch_size
+            train_dataset, val_dataset, batch_size=batch_size, num_workers=1
         )
 
         # Create model with search parameters

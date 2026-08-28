@@ -716,6 +716,15 @@ def prepare_features_and_targets_sequence(
         # except where the underlying driver itself is missing.
         first_row_mask = prepared['DeltaYears'] == 0
         vel[first_row_mask.values] = vel[first_row_mask.values].fillna(0.0)
+        # Winsorize: clip to per-column [q, 1-q] quantiles. Without this,
+        # diffing across imputation/data-regime boundaries produces cliffs
+        # hundreds of standard deviations out that destroy training (see
+        # configs.data.VELOCITY_CLIP_QUANTILE for the lstm_35 post-mortem).
+        from configs.data import VELOCITY_CLIP_QUANTILE
+        if VELOCITY_CLIP_QUANTILE and VELOCITY_CLIP_QUANTILE > 0:
+            lo = vel.quantile(VELOCITY_CLIP_QUANTILE)
+            hi = vel.quantile(1 - VELOCITY_CLIP_QUANTILE)
+            vel = vel.clip(lower=lo, upper=hi, axis=1)
         prepared = pd.concat([prepared, vel], axis=1)
         features = features + list(vel.columns)
         logging.info(

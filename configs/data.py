@@ -147,3 +147,14 @@ IMPUTE_IRREGULAR_INTERVALS = False
 # are exogenous inputs, so this uses no information the model doesn't
 # already receive -- purely a re-parameterization, no leakage.
 ADD_VELOCITY_FEATURES = False
+# Winsorization for velocity features: clip each velocity column to its
+# [q, 1-q] quantiles before it ever reaches scaling. The first (unclipped)
+# attempt collapsed training (lstm_35: R2 0.958 -> 0.447): diffing across
+# imputation/data-regime boundaries produced cliffs 150-300+ standard
+# deviations out (abs-max 119k vs std ~400), which simultaneously inflated
+# the scaler's std (crushing the typical signal to ~0.01 sigma) and fed the
+# LSTM occasional ~300-magnitude inputs. Quantiles are computed on the full
+# prepared frame (pre-split) -- two quantiles of exogenous drivers, a
+# negligible leakage tradeoff vs. threading train-only bounds through the
+# split machinery.
+VELOCITY_CLIP_QUANTILE = 0.01

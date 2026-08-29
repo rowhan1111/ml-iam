@@ -310,6 +310,21 @@ class LSTMTrainerConfig:
     # The generator's output layer is zero-initialised, so this is an exact
     # identity at init and can only depart from the unconditioned model if
     # that reduces loss. Off by default. See LSTMModel._head/_film_cond.
+    #
+    # TESTED AND REJECTED (2026-08-29, lstm_43 vs lstm_42): it did NOT help the
+    # thing it was built for. Coal, the target motivating the whole idea, got
+    # slightly WORSE (R2 0.9685 -> 0.9670), as did Nuclear (-0.0047). Aggregate
+    # was a wash within the seed-noise floor (R2_avg 0.9756 -> 0.9754,
+    # R2_pooled 0.9838 -> 0.9841); the only move beyond noise was MAE
+    # 838.72 -> 808.75 (~3x floor), and that came from Solar/Gas/CH4 -- targets
+    # FiLM was not aimed at.
+    #
+    # Reading: the LSTM was evidently already extracting the carbon-price
+    # regime signal adequately from the plain input vector, so giving it a
+    # privileged multiplicative role added parameters without adding
+    # information. Same lesson as the velocity features (also rejected):
+    # handing this model an explicitly-computed signal it can already infer
+    # changes nothing. Kept as a working off-by-default toggle.
     use_film_conditioning: bool = False
     film_conditioning_features: List[str] = field(default_factory=lambda: ["Price|Carbon"])
     film_hidden_size: int = 32

@@ -147,6 +147,12 @@ class LSTMTrainerConfig:
     # still chose 2. (The best result on this branch is now lstm_39 -- see the
     # architecture note at the top of this class -- not lstm_26.)
     sequence_length: int = 2  # Number of historical timesteps fed into the model
+    # target_offset=1 (warm start) tested 2026-08-29 (lstm_41) and REJECTED:
+    # worse than the identical target_offset=0 config (lstm_39) on every
+    # metric -- R2_avg 0.9624 vs 0.9690, MAE 1130.59 vs 1056.69, RMSE 3960.87
+    # vs 3667.92, all beyond the seed-noise floor. It also shrinks the usable
+    # test set (256,890 vs 275,339 rows) since each sample then needs
+    # seq_len + offset = 3 timesteps, so it costs data as well as accuracy.
     target_offset: int = 0  # Set 1 for warm start: reserves encoder context for future predictions (set 0 for cold start)
     mask_value: float = -1.0
 

@@ -127,6 +127,25 @@ class LSTMTrainerConfig:
     # annealing sharpened the bulk of typical predictions (what MAE measures)
     # rather than fixing outliers (what R2/RMSE are dominated by).
     #
+    # SEED-NOISE FLOOR under this config, measured 2026-08-29 from three
+    # identical runs (lstm_42/44/45, ML_IAM_SEED=0/1/2):
+    #     R2_avg 0.9754-0.9775 (spread 0.0021)
+    #     MAE     784.5-839.0  (spread 54.6)
+    #     RMSE   2918.2-3051.0 (spread 132.8)
+    # This is 3-5x WIDER than the pre-cosine floor (+/-0.002 / +/-10 / +/-40)
+    # measured on lstm_32/33/34, so re-derive it after any material config
+    # change rather than carrying an old number forward. Nothing below ~55 MAE
+    # or ~133 RMSE should be called an improvement on a single seed.
+    #
+    # Ensembling (mean of these 3 seeds) was tested and NOT adopted: it gave
+    # R2 +0.0005, MAE -42.0, RMSE -75.1 vs the best single seed -- all inside
+    # the band above -- for 3x checkpoints, 3x inference compute and new
+    # predict_lstm plumbing. Note it DID help substantially pre-cosine
+    # (+0.007 R2, -258 MAE on lstm_32/33/34): cosine annealing converges each
+    # run instead of leaving it orbiting the minimum, so it already removed
+    # the run-to-run variance that ensembling used to exploit. The two
+    # techniques address the same problem and the cheaper one wins.
+    #
     # Side effect: it also converged and EARLY-STOPPED at epoch 92, where
     # lstm_39 hit the 100 ceiling still improving. That largely closes the
     # "raise max_epochs" question -- the schedule captured that gain without

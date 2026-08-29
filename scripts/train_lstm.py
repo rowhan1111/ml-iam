@@ -27,11 +27,116 @@ def _default_best_params_from_config() -> dict:
     }
 
 
-def derive_splits(data):
-    """From cached processed_data, derive all LSTM splits. Takes seconds.
+def _splits_cache_key(data) -> str:
+    """Fingerprint of everything that changes derive_splits' output.
+
+    Includes both the input frame's contents and every configs.data knob the
+    preprocessing chain reads, so flipping e.g. ADD_VELOCITY_FEATURES or
+    SPLIT_SEED yields a different key and can never silently reuse stale
+    splits (this bites during A/B experiments that toggle those flags
+    between runs).
+    """
+    import hashlib, json
+    import pandas as pd
+    from configs import data as cd
+
+    knobs = [
+        "OUTPUT_VARIABLES", "INDEX_COLUMNS", "NON_FEATURE_COLUMNS",
+        "CATEGORICAL_COLUMNS", "INTERPOLATE_TARGETS", "SCALE_AWARE_IMPUTATION",
+        "NORMALIZE_TARGETS_BY_POPULATION", "POPULATION_COLUMN",
+        "KEEP_PARTIAL_TARGETS", "IMPUTE_IRREGULAR_INTERVALS",
+        "ADD_VELOCITY_FEATURES", "VELOCITY_CLIP_QUANTILE", "SPLIT_SEED",
+        "MAX_SERIES_LENGTH", "MAX_YEAR",
+    ]
+    cfg = {k: getattr(cd, k, None) for k in knobs}
+    frame_fp = int(pd.util.hash_pandas_object(data, index=True).sum())
+    payload = json.dumps(
+        {"cfg": cfg, "shape": list(data.shape),
+         "cols": sorted(map(str, data.columns)), "fp": frame_fp},
+        sort_keys=True, default=str,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+_SPLIT_FRAMES = ("train_data", "val_data", "test_data")
+
+
+def _load_cached_splits(cache_dir):
+    import json
+    import pandas as pd
+    from pathlib import Path
+
+    d = Path(cache_dir)
+    meta_path = d / "meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        splits = json.loads(meta_path.read_text())
+        # Restore the REGION_CATEGORIES global that the uncached path
+        # populates as a side effect. Region is already stored as int codes
+        # in the cached frames, so the names cannot be recovered from them --
+        # without this, anything mapping codes back to labels (plotting,
+        # region_loss_weights, inference) breaks on a cache hit.
+        region_categories = splits.pop("_region_categories", None)
+        if region_categories:
+            from configs.data import REGION_CATEGORIES
+            REGION_CATEGORIES.clear()
+            REGION_CATEGORIES.extend(region_categories)
+        for name in _SPLIT_FRAMES:
+            splits[name] = pd.read_parquet(d / f"{name}.parquet")
+        return splits
+    except Exception as e:  # corrupt/partial cache -- recompute rather than fail
+        logging.warning("Ignoring unusable splits cache at %s (%s)", d, e)
+        return None
+
+
+def _save_cached_splits(cache_dir, splits) -> None:
+    import json
+    from pathlib import Path
+
+    d = Path(cache_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        for name in _SPLIT_FRAMES:
+            splits[name].to_parquet(d / f"{name}.parquet", index=False)
+        meta = {k: v for k, v in splits.items() if k not in _SPLIT_FRAMES}
+        from configs.data import REGION_CATEGORIES
+        meta["_region_categories"] = list(REGION_CATEGORIES)
+        # Write meta last: its presence is what marks the cache complete.
+        (d / "meta.json").write_text(json.dumps(meta))
+    except Exception as e:
+        logging.warning("Could not write splits cache to %s (%s)", d, e)
+
+
+def derive_splits(data, cache_dir=None):
+    """From cached processed_data, derive all LSTM splits.
+
+    Every phase (search/train/test/plot) runs in its own subprocess and so
+    re-derives these identical splits from scratch -- roughly 3-5 min of pure
+    pandas work each, i.e. ~half the wall-clock of a no-search pipeline spent
+    recomputing the same dataframe 4x. When cache_dir is given, the result is
+    memoised there under a key covering both the input data and the relevant
+    configs.data knobs (see _splits_cache_key).
 
     Returns the ephemeral dict that phase functions and trainers expect.
     """
+    if cache_dir is not None:
+        import os as _os
+        key = _splits_cache_key(data)
+        cache_path = _os.path.join(cache_dir, f"splits_{key}")
+        cached = _load_cached_splits(cache_path)
+        if cached is not None:
+            logging.info("Loaded splits from cache %s (skipped re-derivation)", cache_path)
+            return cached
+        splits = _derive_splits_uncached(data)
+        _save_cached_splits(cache_path, splits)
+        logging.info("Derived splits and cached them at %s", cache_path)
+        return splits
+    return _derive_splits_uncached(data)
+
+
+def _derive_splits_uncached(data):
+    """The actual (expensive) derivation. See derive_splits."""
     import pandas as pd
     from src.data.preprocess import (
         set_region_categories,
@@ -104,7 +209,7 @@ def search_lstm(store):
     """Run hyperparameter search and save best_params."""
     logging.info("Starting hyperparameter search for LSTM...")
     data = store.load_processed_data()
-    splits = derive_splits(data)
+    splits = derive_splits(data, cache_dir=str(store._cache_dir()))
 
     from src.trainers.lstm_trainer import hyperparameter_search_lstm
 
@@ -144,7 +249,7 @@ def train_lstm(store):
 
     logging.info("Starting final LSTM training...")
     data = store.load_processed_data()
-    splits = derive_splits(data)
+    splits = derive_splits(data, cache_dir=str(store._cache_dir()))
 
     best_params = store.load_best_params()
 
@@ -238,7 +343,7 @@ def test_lstm(store):
 
     logging.info("Testing LSTM model...")
     data = store.load_processed_data()
-    splits = derive_splits(data)
+    splits = derive_splits(data, cache_dir=str(store._cache_dir()))
     session_state = _build_predict_state(store, splits)
 
     preds = _predict_lstm(session_state, store.run_id)
@@ -265,7 +370,7 @@ def plot_lstm(store):
 
     logging.info("Plotting LSTM predictions...")
     data = store.load_processed_data()
-    splits = derive_splits(data)
+    splits = derive_splits(data, cache_dir=str(store._cache_dir()))
     pred_bundle = store.load_predictions()
     preds = pred_bundle["preds"]
     targets = splits["targets"]

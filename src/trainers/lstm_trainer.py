@@ -440,6 +440,8 @@ class LSTMModel(LightningModule):
         aux_loss_weight: float = 0.0,
         target_weights: Optional[List[float]] = None,
         use_uncertainty_weighting: bool = False,
+        film_feature_indices: Optional[List[int]] = None,
+        film_hidden_size: int = 32,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -530,6 +532,43 @@ class LSTMModel(LightningModule):
         if self.use_uncertainty_weighting:
             self.log_vars = nn.Parameter(torch.zeros(output_size, dtype=torch.float32))
 
+        # FiLM conditioning (Perez et al. 2018, "FiLM: Visual Reasoning with a
+        # General Conditioning Layer"), opt-in via
+        # LSTMTrainerConfig.use_film_conditioning. Motivation: SHAP shows
+        # Price|Carbon is the #1 driver for all 9 targets by a 2-4x margin --
+        # it behaves like a REGIME variable (a carbon price crossing a
+        # threshold changes the dynamics, not just the level), yet it enters
+        # as 1 of 84 equal input columns. FiLM instead lets it modulate the
+        # shared representation multiplicatively:
+        #     h' = (1 + gamma(c)) * h + beta(c)
+        # Conditioning vector c is [last-timestep value, window mean] per
+        # configured feature, so it is independent of sequence_length.
+        # The output layer is ZERO-initialised, so gamma=beta=0 and the layer
+        # is an exact identity at step 0 -- it can only depart from the
+        # unconditioned model if that actually reduces loss.
+        film_feature_indices = film_feature_indices or []
+        self.film_feature_dim = len(film_feature_indices)
+        if self.film_feature_dim > 0:
+            self.register_buffer(
+                "film_feature_indices",
+                torch.tensor(film_feature_indices, dtype=torch.long),
+            )
+            film_out = nn.Linear(film_hidden_size, 2 * lstm_output_size)
+            nn.init.zeros_(film_out.weight)
+            nn.init.zeros_(film_out.bias)
+            self.film_generator = nn.Sequential(
+                nn.Linear(2 * self.film_feature_dim, film_hidden_size),
+                nn.ReLU(),
+                film_out,
+            )
+            logging.info(
+                "LSTMModel: FiLM conditioning ENABLED on %d feature(s), "
+                "modulating a %d-dim representation (identity at init)",
+                self.film_feature_dim, lstm_output_size,
+            )
+        else:
+            self.film_generator = None
+
         self.optimizer_name = optimizer
         self.weight_decay = weight_decay
         self.scheduler_name = scheduler
@@ -562,6 +601,21 @@ class LSTMModel(LightningModule):
             logging.warning(
                 "LSTMModel: use_grud_missingness=True but grud_feature_indices is empty; decay disabled."
             )
+
+    def _film_cond(self, raw_exogenous_seq):
+        """Build the FiLM conditioning vector from the raw (pre-embedding)
+        continuous inputs: [last-timestep value, window mean] per feature."""
+        if self.film_generator is None:
+            return None
+        c = raw_exogenous_seq.index_select(-1, self.film_feature_indices)  # [B,T,n]
+        return torch.cat([c[:, -1, :], c.mean(dim=1)], dim=-1)             # [B,2n]
+
+    def _head(self, repr_, cond):
+        """Dense head, with FiLM modulation of the representation when enabled."""
+        if self.film_generator is not None and cond is not None:
+            gamma, beta = self.film_generator(cond).chunk(2, dim=-1)
+            repr_ = (1.0 + gamma) * repr_ + beta
+        return self.dense(repr_)
 
     def _embed_categoricals(self, cat_indices):
         """Compute embedding vectors from categorical indices.
@@ -616,6 +670,11 @@ class LSTMModel(LightningModule):
         """
         batch_size, seq_len, _ = exogenous_seq.size()
 
+        # FiLM conditioning is read from the RAW continuous inputs, before
+        # embeddings are appended (appending does not shift earlier indices,
+        # but taking it here keeps the indices unambiguous).
+        film_cond = self._film_cond(exogenous_seq)
+
         # Compute embeddings and concatenate with continuous features
         emb = self._embed_categoricals(cat_indices)
         if emb is not None:
@@ -651,8 +710,8 @@ class LSTMModel(LightningModule):
                 v_t = x[:, -1, :].unsqueeze(1)
                 lstm_out2, _ = self.lstm(v_t, (hidden, cell))
                 final_repr = lstm_out2[:, 0, :]
-                return _maybe_with_aux(self.dense(final_repr), final_repr)
-            return _maybe_with_aux(self.dense(last_output), last_output)
+                return _maybe_with_aux(self._head(final_repr, film_cond), final_repr)
+            return _maybe_with_aux(self._head(last_output, film_cond), last_output)
 
         # --- Step-by-step path: needed for GRU-D's per-timestep input/hidden decay. ---
         hidden = None
@@ -689,7 +748,7 @@ class LSTMModel(LightningModule):
             else:
                 lstm_out, (hidden, cell) = self.lstm(v_t, (hidden, cell) if hidden is not None else None)
                 final_repr = lstm_out[:, 0, :]
-                current_pred = self.dense(final_repr)
+                current_pred = self._head(final_repr, film_cond)
 
             predictions.append(current_pred)
 
@@ -701,7 +760,7 @@ class LSTMModel(LightningModule):
             v_t = u_forecast.unsqueeze(1)
             lstm_out2, _ = self.lstm(v_t, (hidden, cell) if hidden is not None else None)
             final_repr = lstm_out2[:, 0, :]
-            return _maybe_with_aux(self.dense(final_repr), final_repr)
+            return _maybe_with_aux(self._head(final_repr, film_cond), final_repr)
         return _maybe_with_aux(predictions[-1], final_repr)
 
     def _masked_mse(self, y_hat, y, target_obs, sample_weight=None):
@@ -952,6 +1011,7 @@ def create_lstm_model(
     grud_feature_indices: Optional[List[int]] = None,
     n_aux_heads: int = 0,
     target_weights: Optional[List[float]] = None,
+    film_feature_indices: Optional[List[int]] = None,
 ) -> LSTMModel:
     """Create LSTM model with given configuration.
 
@@ -992,6 +1052,8 @@ def create_lstm_model(
         aux_loss_weight=config.shap_aux_loss_weight,
         target_weights=target_weights,
         use_uncertainty_weighting=config.use_uncertainty_weighting,
+        film_feature_indices=film_feature_indices,
+        film_hidden_size=config.film_hidden_size,
     )
 
 
@@ -1592,6 +1654,15 @@ def train_final_lstm(
     output_size = len(targets)
     n_aux_heads = len(train_dataset.aux_feature_names)
 
+    film_feature_indices = []
+    if _default_cfg.use_film_conditioning:
+        missing = [f for f in _default_cfg.film_conditioning_features if f not in encoded_features]
+        if missing:
+            logging.warning("FiLM conditioning features not found, ignoring: %s", missing)
+        film_feature_indices = [encoded_features.index(f)
+                                for f in _default_cfg.film_conditioning_features
+                                if f in encoded_features]
+
     model = create_lstm_model(
         encoded_features, output_size, config,
         num_model_families=num_model_families,
@@ -1599,6 +1670,7 @@ def train_final_lstm(
         grud_feature_indices=grud_feature_indices,
         n_aux_heads=n_aux_heads,
         target_weights=target_weights,
+        film_feature_indices=film_feature_indices,
     )
 
     # Create final trainer with early stopping and CSV logging
@@ -1655,6 +1727,7 @@ def train_final_lstm(
         session_state["lstm_log1p_targets"] = log1p_targets
         session_state["lstm_use_region_loss_weighting"] = _default_cfg.use_region_loss_weighting
         session_state["lstm_use_uncertainty_weighting"] = _default_cfg.use_uncertainty_weighting
+        session_state["lstm_use_film_conditioning"] = _default_cfg.use_film_conditioning
         session_state["lstm_shap_aux_head_features"] = train_dataset.aux_feature_names
 
 

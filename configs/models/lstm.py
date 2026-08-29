@@ -292,6 +292,28 @@ class LSTMTrainerConfig:
     # default. See LSTMModel._masked_mse.
     use_uncertainty_weighting: bool = True
 
+    # FiLM conditioning (Perez et al. 2018). Aimed at the one failure mode
+    # that survived the optimization wins: the model cannot produce
+    # NON-MONOTONIC trajectories. Concretely (IDN / IMAGE 3.2 / SSP2-baseline,
+    # lstm_40): actual Coal dips to 1852 by 2070 then rebounds to 6219 by
+    # 2100, while the model draws a smooth rise straight through the trough
+    # (+3923 at the worst point, 60% MAPE). Coal is also the worst target
+    # overall (R2 0.9554) and has the highest trend-strength/error
+    # correlation of any target (0.63).
+    #
+    # Hypothesis: Price|Carbon is the #1 SHAP driver for all 9 targets by a
+    # 2-4x margin and behaves like a REGIME variable -- a carbon price
+    # crossing a threshold changes the dynamics, not just the level -- yet it
+    # currently enters as 1 of 84 equal input columns. FiLM lets it modulate
+    # the shared representation multiplicatively instead:
+    #     h' = (1 + gamma(c)) * h + beta(c)
+    # The generator's output layer is zero-initialised, so this is an exact
+    # identity at init and can only depart from the unconditioned model if
+    # that reduces loss. Off by default. See LSTMModel._head/_film_cond.
+    use_film_conditioning: bool = False
+    film_conditioning_features: List[str] = field(default_factory=lambda: ["Price|Carbon"])
+    film_hidden_size: int = 32
+
     # log1p target transform. Diagnostic (2026-08-26, per-trajectory eval
     # harness) found Primary Energy|Nuclear is uniquely zero-inflated (6.6%
     # exactly-zero rows, ~5x every other target) with a wide right tail

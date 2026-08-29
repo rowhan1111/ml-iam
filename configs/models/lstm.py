@@ -97,8 +97,42 @@ class LSTMTrainerConfig:
     weight_decay: float = 1e-5
 
     # Scheduler
-    scheduler: Optional[str] = None
-    scheduler_params: Dict[str, Any] = field(default_factory=dict)
+    # 2026-08-29 (lstm_40): cosine annealing adopted as default. T_max is set
+    # to match max_epochs so the schedule completes one full half-cosine
+    # (lr 0.005 -> ~0) rather than being truncated mid-anneal.
+    #
+    # vs lstm_39 (identical config, constant lr): R2_avg 0.9690 -> 0.9756
+    # (~3x the +/-0.002 seed-noise floor), R2_pooled 0.9765 -> 0.9838,
+    # MAE 1056.69 -> 838.72 (~22x the +/-10 floor), RMSE 3667.92 -> 3051.14.
+    # First config on this branch to beat the pre-merge lstm_09 benchmark on
+    # every metric (MAE 1096.19, RMSE 3370.79, R2_pooled 0.9804) -- and on a
+    # larger test set (275,339 vs 238,468 rows).
+    #
+    # Why it helps this much, from the val_loss traces: under constant lr,
+    # lstm_39 visibly REGRESSED late (e50 -7.07 -> e75 -6.57) before crawling
+    # back to -7.27 at e99 -- the classic constant-step "noise ball", orbiting
+    # the minimum at a radius set by lr. lstm_40 descends monotonically
+    # (e50 -7.25 -> e75 -8.27 -> e90 -8.32) and the two only diverge sharply
+    # from e75, exactly where cosine drops lr ~7x then ~40x. So the gain comes
+    # from late-training refinement at small lr, not from early exploration.
+    # Two compounding reasons it is larger than a textbook cosine gain:
+    #   1. The search picked 0.005 as the best CONSTANT rate -- a compromise
+    #      between early progress and late thrashing. Annealing removes that
+    #      tradeoff, so cosine partly undoes a constraint the search faced.
+    #   2. Uncertainty weighting makes the objective non-stationary (learnable
+    #      per-target log_vars). Constant lr keeps perturbing both the weights
+    #      and the task balance; annealing lets the log_vars settle, which
+    #      stabilizes the objective being descended.
+    # Consistent with (1): MAE gained ~22x the noise floor vs R2's ~3x --
+    # annealing sharpened the bulk of typical predictions (what MAE measures)
+    # rather than fixing outliers (what R2/RMSE are dominated by).
+    #
+    # Side effect: it also converged and EARLY-STOPPED at epoch 92, where
+    # lstm_39 hit the 100 ceiling still improving. That largely closes the
+    # "raise max_epochs" question -- the schedule captured that gain without
+    # spending more wall-clock (it used 8 fewer epochs).
+    scheduler: Optional[str] = "cosine"
+    scheduler_params: Dict[str, Any] = field(default_factory=lambda: {"T_max": 100})
 
     # Data processing
     # 2026-08-18: reverted 2->1 when upstream's bb80334 removed the whole

@@ -907,6 +907,20 @@ class LSTMModel(LightningModule):
         }
 
 
+def _resolve_region_scale_weights(cfg):
+    """Pick the region-scale weight dict a config asks for.
+
+    Two derivations are available (see configs/models/lstm.py): the shipped
+    frequency-based weights, and error-contribution-derived ones. Returns None
+    when region-scale weighting is off entirely.
+    """
+    if not getattr(cfg, "use_region_scale_loss_weighting", False):
+        return None
+    if getattr(cfg, "use_error_derived_region_scale_weights", False):
+        return cfg.region_scale_loss_weights_error_derived
+    return cfg.region_scale_loss_weights
+
+
 def create_lstm_datasets(
     train_data: pd.DataFrame,
     val_data: pd.DataFrame,
@@ -1401,7 +1415,7 @@ def hyperparameter_search_lstm_sequential(
     # model we don't actually use. Read once from config defaults, exactly
     # like train_final_lstm does.
     _regime = LSTMTrainerConfig()
-    _region_scale_w = _regime.region_scale_loss_weights if _regime.use_region_scale_loss_weighting else None
+    _region_scale_w = _resolve_region_scale_weights(_regime)
     _log1p = _regime.log1p_transform_targets if _regime.use_log1p_target_transform else None
 
     # Datasets depend only on sequence_length among the searched params, and
@@ -1589,9 +1603,7 @@ def train_final_lstm(
     # off unless set in configs/models/lstm.py).
     use_grud_missingness = LSTMTrainerConfig().use_grud_missingness
     _default_cfg = LSTMTrainerConfig()
-    region_scale_loss_weights = (
-        _default_cfg.region_scale_loss_weights if _default_cfg.use_region_scale_loss_weighting else None
-    )
+    region_scale_loss_weights = _resolve_region_scale_weights(_default_cfg)
     aux_head_features = (
         _default_cfg.shap_aux_head_features if _default_cfg.use_shap_aux_heads else None
     )
@@ -1865,7 +1877,8 @@ def predict_lstm(session_state: Dict, run_id: str) -> np.ndarray:
     else:
         obs_mask = None
 
-    save_metrics(run_id, y_test, aligned_preds, observed_mask=obs_mask)
+    save_metrics(run_id, y_test, aligned_preds, test_data=test_data,
+                 observed_mask=obs_mask, population=population)
 
     # Store horizon data for plotting (like TFT pattern)
     session_state["horizon_df"] = test_data

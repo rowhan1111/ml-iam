@@ -277,16 +277,32 @@ def test_xgb_autoregressively(
     return full_preds
 
 
-def save_metrics(run_id, y_true, y_pred, test_data=None, observed_mask=None):
+def save_metrics(run_id, y_true, y_pred, test_data=None, observed_mask=None,
+                 population=None):
     """Save performance metrics to a CSV file under the specified run directory.
 
     When *observed_mask* is provided (KEEP_PARTIAL_TARGETS=True), metrics are
     computed on observed elements only.  Otherwise all elements are used.
 
-    If test_data is provided, also compute metrics by region type.
+    If test_data is provided, also compute metrics by region scale.
+
+    Scale-free companions to MAE/RMSE (2026-08-31 diagnostic on lstm_45):
+    absolute MAE is effectively a *population-weighted* metric, because
+    targets are trained per-capita and denormalized by multiplying back by
+    population.  World rows are 3.9% of observations but carry 23.6% of total
+    absolute error -- yet on any scale-free measure World is the BEST-fit
+    scale (per-capita MAE 0.54 vs ISO3's 1.00; median relative error 4.5% vs
+    6.3%).  It looks worst only because its mean population is 16x ISO3's.
+    Steering on absolute MAE alone therefore hands ~a quarter of the vote to
+    82 World trajectories.  "Median Relative Error" and "MAE (per-capita)"
+    are reported alongside so adoption decisions can be checked against a
+    metric that is not dominated by aggregation level.  *population* is the
+    per-row population vector used for denormalization (optional; when
+    omitted the per-capita column is NaN).
     """
 
-    def compute_metrics(y_true_subset, y_pred_subset, subset_name="Overall", obs=None):
+    def compute_metrics(y_true_subset, y_pred_subset, subset_name="Overall", obs=None,
+                        pop=None, total_abs_error=None):
         results = []
 
         def _r2(yt, yp):
@@ -294,10 +310,18 @@ def save_metrics(run_id, y_true, y_pred, test_data=None, observed_mask=None):
             ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
             return 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
 
-        def _metrics(yt, yp, per_target_r2):
+        def _metrics(yt, yp, per_target_r2, pop_flat=None):
             mse = mean_squared_error(yt, yp)
-            mae = float(np.mean(np.abs(yt - yp)))
+            abs_err = np.abs(yt - yp)
+            mae = float(np.mean(abs_err))
             rmse = float(np.sqrt(mse))
+            # Scale-free companions -- see the docstring on save_metrics.
+            median_rel = float(np.median(abs_err / np.maximum(np.abs(yt), 1e-9)))
+            mae_percap = (float(np.mean(abs_err / pop_flat))
+                          if pop_flat is not None and np.all(pop_flat > 0) else np.nan)
+            sum_abs = float(abs_err.sum())
+            err_share = (100.0 * sum_abs / total_abs_error
+                         if total_abs_error else np.nan)
             r2_pooled = _r2(yt, yp)
             try:
                 yt_f, yp_f = yt.flatten(), yp.flatten()
@@ -313,6 +337,9 @@ def save_metrics(run_id, y_true, y_pred, test_data=None, observed_mask=None):
                 "R2 Score (pooled)": r2_pooled,
                 "MAE": mae,
                 "RMSE": rmse,
+                "Median Relative Error": median_rel,
+                "MAE (per-capita)": mae_percap,
+                "Share of Total Abs Error %": err_share,
                 "Sample Size": len(yt),
             }
 
@@ -340,59 +367,99 @@ def save_metrics(run_id, y_true, y_pred, test_data=None, observed_mask=None):
         # Flatten for pooled metrics
         yt_flat = yt_2d.flatten()
         yp_flat = yp_2d.flatten()
+        # Broadcast population across targets so it survives the same
+        # mask/flatten path as the values it divides.
+        pop_flat = None
+        if pop is not None:
+            pop_flat = np.broadcast_to(
+                np.asarray(pop, dtype=float).reshape(-1, 1), yt_2d.shape
+            ).flatten()
 
         if obs_2d is not None:
             mask = obs_2d.astype(bool).flatten()
             yt_flat = yt_flat[mask]
             yp_flat = yp_flat[mask]
+            if pop_flat is not None:
+                pop_flat = pop_flat[mask]
 
         valid = np.isfinite(yt_flat) & np.isfinite(yp_flat)
+        if pop_flat is not None:
+            valid &= np.isfinite(pop_flat) & (pop_flat > 0)
         if valid.any():
-            results.append(_metrics(yt_flat[valid], yp_flat[valid], per_target_r2))
+            results.append(_metrics(yt_flat[valid], yp_flat[valid], per_target_r2,
+                                    pop_flat=pop_flat[valid] if pop_flat is not None else None))
 
         return results
 
+    # Total absolute error over all observed elements -- denominator for each
+    # subset's "Share of Total Abs Error %".
+    _yt = np.asarray(y_true); _yp = np.asarray(y_pred)
+    if _yt.ndim == 1:
+        _yt, _yp = _yt.reshape(-1, 1), _yp.reshape(-1, 1)
+    _ae = np.abs(_yt - _yp)
+    if observed_mask is not None:
+        _ae = np.where(np.asarray(observed_mask).astype(bool), _ae, np.nan)
+    total_abs_error = float(np.nansum(np.where(np.isfinite(_ae), _ae, np.nan)))
+
     # Compute overall metrics
-    all_metrics = compute_metrics(y_true, y_pred, "Overall", obs=observed_mask)
+    all_metrics = compute_metrics(y_true, y_pred, "Overall", obs=observed_mask,
+                                  pop=population, total_abs_error=total_abs_error)
 
-    # If test_data is provided, compute metrics by region type
-    if test_data is not None and 'Region' in test_data.columns:
-        regions = test_data['Region'].unique()
-        R10 = [region for region in regions if region.startswith('R10')]
-        R6 = [region for region in regions if region.startswith('R6')]
-        R5 = [region for region in regions if region.startswith('R5')]
-        World = [region for region in regions if region.startswith('World')]
-        ISO = [region for region in regions if not (region.startswith('R10') or region.startswith('R6') or region.startswith('R5') or region.startswith('World'))]
-
+    # If test_data is provided, compute metrics by region scale.
+    #
+    # Prefer the precomputed Region_Scale column (added in process_data) --
+    # the LSTM path passes Region as integer category codes, so the old
+    # str.startswith prefix matching silently produced no subsets at all
+    # (every LSTM performance.csv before 2026-08-31 has only the Overall
+    # row).  Fall back to prefix matching for callers that still hand over
+    # string region labels.
+    region_groups = {}
+    if test_data is not None and 'Region_Scale' in test_data.columns:
+        scale_col = test_data['Region_Scale'].astype(str)
+        region_groups = {s: [s] for s in scale_col.unique()}
+        group_col = scale_col
+    elif test_data is not None and 'Region' in test_data.columns:
+        regions = [r for r in test_data['Region'].unique() if isinstance(r, str)]
         region_groups = {
-            'R10': R10,
-            'R6': R6,
-            'R5': R5,
-            'World': World,
-            'ISO': ISO
+            'R10': [r for r in regions if r.startswith('R10')],
+            'R6': [r for r in regions if r.startswith('R6')],
+            'R5': [r for r in regions if r.startswith('R5')],
+            'World': [r for r in regions if r.startswith('World')],
+            'ISO': [r for r in regions if not r.startswith(('R10', 'R6', 'R5', 'World'))],
         }
+        group_col = test_data['Region']
 
+    if region_groups:
         for region_type, region_list in region_groups.items():
             if len(region_list) > 0:
-                region_mask = test_data['Region'].isin(region_list)
+                region_mask = group_col.isin(region_list)
                 region_positions = np.where(region_mask.values)[0]
 
                 y_true_region = y_true[region_positions]
                 y_pred_region = y_pred[region_positions]
                 obs_region = observed_mask[region_positions] if observed_mask is not None else None
 
+                pop_region = (np.asarray(population)[region_positions]
+                              if population is not None else None)
+
                 if len(y_true_region) > 0:
-                    region_results = compute_metrics(y_true_region, y_pred_region, region_type, obs=obs_region)
+                    region_results = compute_metrics(y_true_region, y_pred_region, region_type,
+                                                     obs=obs_region, pop=pop_region,
+                                                     total_abs_error=total_abs_error)
                     all_metrics.extend(region_results)
 
                     try:
                         headline = region_results[0]
                         logging.info(
-                            "Run %s %s regions (%d samples) -> MSE=%.4f RMSE=%.4f MAE=%.4f R2_avg=%.4f R2_pooled=%.4f Pearson=%.4f",
+                            "Run %s %s regions (%d samples) -> MSE=%.4f RMSE=%.4f MAE=%.4f "
+                            "medRelErr=%.4f MAE_percap=%.4f errShare=%.1f%% R2_avg=%.4f R2_pooled=%.4f Pearson=%.4f",
                             run_id, region_type, int(headline["Sample Size"]),
                             float(headline["Mean Squared Error"]),
                             float(headline["RMSE"]),
                             float(headline["MAE"]),
+                            float(headline["Median Relative Error"]),
+                            float(headline["MAE (per-capita)"]),
+                            float(headline["Share of Total Abs Error %"]),
                             float(headline["R2 Score (per-target avg)"]),
                             float(headline["R2 Score (pooled)"]),
                             float(headline["Pearson Correlation"]) if not np.isnan(headline["Pearson Correlation"]) else float('nan'),
@@ -411,10 +478,14 @@ def save_metrics(run_id, y_true, y_pred, test_data=None, observed_mask=None):
     try:
         headline = all_metrics[0]
         logging.info(
-            "Run %s overall metrics -> MSE=%.4f RMSE=%.4f MAE=%.4f R2_avg=%.4f R2_pooled=%.4f Pearson=%.4f",
+            "Run %s overall metrics -> MSE=%.4f RMSE=%.4f MAE=%.4f medRelErr=%.4f "
+            "MAE_percap=%.4f R2_avg=%.4f R2_pooled=%.4f Pearson=%.4f",
             run_id,
             float(headline["Mean Squared Error"]), float(headline["RMSE"]),
-            float(headline["MAE"]), float(headline["R2 Score (per-target avg)"]),
+            float(headline["MAE"]),
+            float(headline["Median Relative Error"]),
+            float(headline["MAE (per-capita)"]),
+            float(headline["R2 Score (per-target avg)"]),
             float(headline["R2 Score (pooled)"]),
             float(headline["Pearson Correlation"]) if not np.isnan(headline["Pearson Correlation"]) else float('nan')
         )

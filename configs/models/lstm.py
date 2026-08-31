@@ -212,6 +212,37 @@ class LSTMTrainerConfig:
         "World": 3.04,
     })
 
+    # Alternative basis for the weights above, derived from *error
+    # contribution* rather than row frequency (2026-08-31).  Motivation: the
+    # reported MAE is population-weighted (targets train per-capita and are
+    # denormalized by multiplying back), so World is 3.9% of observations but
+    # 23.6% of total absolute error -- the loss weighted it 3.04x while the
+    # metric effectively weights it ~12x per observation.  Weight is
+    # sqrt(MAE_scale / MAE_R10) measured on lstm_45, same gentle sqrt
+    # convention as above.
+    #
+    # NOTE the derivations largely coincide.  Against R10, the three candidate
+    # bases give:
+    #     scale   frequency   error-contribution   population
+    #     ISO3      1.11            0.86              0.81
+    #     R10       1.00            1.00              1.00
+    #     R6        1.82            1.30              1.32
+    #     R5        1.33            1.34              1.42
+    #     World     3.03            2.98              3.25
+    # World -- the scale the diagnostic flagged -- lands at ~3 under all
+    # three, because the rarest aggregation levels are also the largest ones.
+    # So the shipped frequency weights are already near-optimal on the axis
+    # the diagnostic criticized; the only material deltas are R6 (1.85->1.30)
+    # and ISO3 (1.06->0.86).  Expect a small effect.
+    use_error_derived_region_scale_weights: bool = False
+    region_scale_loss_weights_error_derived: Dict[str, float] = field(default_factory=lambda: {
+        "ISO3": 0.86,
+        "R10": 1.00,
+        "R5": 1.34,
+        "R6": 1.30,
+        "World": 2.98,
+    })
+
     # Per-country loss weighting. Per-trajectory eval harness (2026-08-26)
     # found IDN is the single worst-tracked ISO3 country by a wide margin
     # (median trajectory sMAPE 40.5%, vs 26.7% for the next real-sample

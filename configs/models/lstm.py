@@ -233,7 +233,28 @@ class LSTMTrainerConfig:
     # three, because the rarest aggregation levels are also the largest ones.
     # So the shipped frequency weights are already near-optimal on the axis
     # the diagnostic criticized; the only material deltas are R6 (1.85->1.30)
-    # and ISO3 (1.06->0.86).  Expect a small effect.
+    # and ISO3 (1.06->0.86).
+    #
+    # TESTED AND REJECTED (lstm_46, seed 0, vs lstm_42 at the same seed):
+    #                   lstm_42(freq)  lstm_46(error)   delta   vs noise band
+    #     R2 per-target     0.9756        0.9757       +0.0001      0.05x
+    #     MAE             838.72        836.01         -2.71        0.05x
+    #     RMSE           3051.14       3021.72        -29.42        0.22x
+    # Every delta is inside the 3-seed noise band (0.0021 / 54.6 / 132.8),
+    # and the scale-free metrics moved slightly the WRONG way (median
+    # relative error 0.0672 -> 0.0674, per-capita MAE 0.8863 -> 0.8886).
+    # R6 -- the scale whose weight changed most -- improved 956.8 -> 928.8
+    # MAE, but the frequency-weight seeds span 912-957 there, so that too is
+    # inside noise; its R2 (0.9767 vs a 0.9750-0.9759 seed band) is +0.0008
+    # over the band on a single seed, too marginal to act on.
+    #
+    # Reading: the rejection is not "weighting doesn't matter" -- it is that
+    # these two derivations are nearly the same weighting. Whatever headroom
+    # exists at World is not reachable by reweighting a loss that already
+    # weights World ~3x. Note also lstm_46 landed on top of lstm_42, the
+    # WORST of the three frequency seeds; the seed spread (784-839 MAE)
+    # dwarfs the treatment effect (-2.7), which is why this needed a
+    # same-seed pairing rather than a compare-to-best.
     use_error_derived_region_scale_weights: bool = False
     region_scale_loss_weights_error_derived: Dict[str, float] = field(default_factory=lambda: {
         "ISO3": 0.86,

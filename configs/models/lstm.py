@@ -186,6 +186,21 @@ class LSTMTrainerConfig:
     # src/trainers/lstm_trainer.py.
     use_grud_missingness: bool = True
 
+    # Which validation quantity drives early stopping and best-checkpoint
+    # selection. "val_loss" is the training objective itself; "val_mse" is an
+    # unweighted, equal-per-target masked MSE that ignores uncertainty
+    # weighting and all sample/target weights (see
+    # LSTMModel._plain_masked_mse).
+    #
+    # Why this is a real choice: decomposing lstm_45's saved checkpoint,
+    # val_loss = precision-weighted MSE + 0.5*sum(log_vars) came to
+    # -8.51 = +7.08 + (-15.59). The confidence/regularizer term carries about
+    # twice the magnitude of the accuracy term, so val_loss can improve
+    # because the model grew more *confident* rather than more *accurate* --
+    # while being exactly what checkpoint selection optimizes. val_mse is
+    # always logged either way, so the two can be compared post hoc.
+    checkpoint_monitor: str = "val_loss"
+
     # Region-scale-aware loss weighting. Diagnostic on lstm_25 found
     # "World"-aggregate rows are only 3.8% of training data (vs 31-35% for
     # ISO3/R10) and the worst-performing scale for every target (R2 as low

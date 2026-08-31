@@ -796,6 +796,31 @@ class LSTMModel(LightningModule):
         weighted_obs = weighted_obs * self.target_weight_vec
         return (sq_err * weighted_obs).sum() / weighted_obs.sum().clamp(min=1)
 
+    def _plain_masked_mse(self, y_hat, y, target_obs):
+        """Unweighted masked MSE -- a pure accuracy signal, for monitoring only.
+
+        Deliberately ignores every weighting the training loss applies:
+        uncertainty weighting, region-scale/per-country sample weights, and
+        fixed per-target weights.  Averages each target's own masked MSE with
+        equal weight (matching the "R2 per-target avg" reporting convention)
+        so densely-observed targets cannot dominate.
+
+        Motivation (2026-08-31, lstm_45 checkpoint decomposition): under
+        uncertainty weighting the logged val_loss is
+        sum_j[exp(-log_var_j)*mse_j + 0.5*log_var_j], and at the saved epoch
+        the 0.5*sum(log_vars) term was -15.59 against an accuracy term of
+        +7.08 -- i.e. the confidence/regularizer term carries roughly twice
+        the magnitude of the accuracy term.  val_loss therefore improves when
+        the model becomes more *confident*, not only when it becomes more
+        *accurate*, yet it is what early stopping and best-checkpoint
+        selection optimize against.  Logging this alongside makes the two
+        separable, and LSTMTrainerConfig.checkpoint_monitor can select it.
+        """
+        sq_err = (y_hat - y) ** 2
+        per_target_num = (sq_err * target_obs).sum(dim=0)
+        per_target_den = target_obs.sum(dim=0).clamp(min=1)
+        return (per_target_num / per_target_den).mean()
+
     def _step_with_optional_aux(self, batch, log_name):
         """Shared primary(+aux) loss computation for training_step/validation_step.
 
@@ -835,6 +860,11 @@ class LSTMModel(LightningModule):
                 self.log(f'{log_name}_loss_aux', aux_loss, sync_dist=True)
 
         self.log(f'{log_name}_loss', loss, prog_bar=True, sync_dist=True)
+        # Unweighted accuracy companion -- see _plain_masked_mse. Always
+        # logged; only *monitored* when checkpoint_monitor selects it.
+        if target_obs is not None:
+            self.log(f'{log_name}_mse', self._plain_masked_mse(y_hat, y, target_obs),
+                     sync_dist=True)
         return loss
 
     def training_step(self, batch, batch_idx):
@@ -1100,14 +1130,21 @@ def create_lstm_final_trainer(
     ckpt_path: str,
     log_dir: Optional[str] = None,
 ) -> Trainer:
-    """Create trainer for final LSTM model training with early stopping on val_loss."""
+    """Create trainer for final LSTM model training with early stopping.
+
+    The monitored quantity is LSTMTrainerConfig.checkpoint_monitor -- either
+    the training loss itself ("val_loss", the default) or the unweighted
+    accuracy companion ("val_mse"). See LSTMModel._plain_masked_mse for why
+    the two can disagree under uncertainty weighting.
+    """
+    monitor = getattr(config, "checkpoint_monitor", "val_loss") or "val_loss"
     early_stop = EarlyStopping(
-        monitor="val_loss", patience=config.final_patience, mode="min",
+        monitor=monitor, patience=config.final_patience, mode="min",
     )
     checkpoint = ModelCheckpoint(
         dirpath=os.path.dirname(ckpt_path),
         filename=os.path.splitext(os.path.basename(ckpt_path))[0],
-        monitor="val_loss",
+        monitor=monitor,
         mode="min",
         save_top_k=1,
     )
